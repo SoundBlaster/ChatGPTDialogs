@@ -96,6 +96,68 @@ ACTIVATION_DELAY=2 SCROLL_PAUSE=2 MAX_SCROLLS=30 make capture-browser
 
 `ContextBuilder` is the local viewer/editor for extracted dialogs. Point it at `import_json/` or at another directory containing compatible dialog JSON files.
 
+### 6. Back up cloud conversations directly
+
+The experimental cloud backup CLI reads the personal ChatGPT history using
+the existing Codex CLI ChatGPT login. It requires Python 3.10+ and uses only
+the standard library.
+
+```bash
+codex login status
+# If necessary, use codex login and sign in with ChatGPT.
+
+python3 scripts/cloud_backup.py catalog
+python3 scripts/cloud_backup.py fetch <conversation-uuid>
+python3 scripts/cloud_backup.py sync
+python3 scripts/cloud_backup.py verify
+```
+
+To store backups on a separate drive, pass the same archive directory to each
+command. To try the newest ten conversations first, use:
+
+```bash
+python3 scripts/cloud_backup.py --archive-dir /path/to/backup sync --limit 10
+python3 scripts/cloud_backup.py --archive-dir /path/to/backup verify
+```
+
+Each command defaults to `import/cloud_backup/`. A separate subdirectory is
+used for each authenticated account. It contains:
+
+- `catalog.json` with ordinary, archived and owned-project conversation IDs,
+  timestamps and titles;
+- `raw/<conversation-id>/<sha256>.json.gz` with the complete returned
+  conversation object, including message trees, alternate branches, IDs,
+  timestamps, and tool and attachment metadata;
+- `dialogs/` with normalized JSON for the visible current branch, compatible
+  with ContextBuilder and `scripts/detect_lineage.py`;
+- `state/` with the last completed snapshot for each conversation.
+
+`sync` refreshes the catalog and downloads conversations that are new or
+updated. Previous raw versions are retained even when the cloud conversation
+changes or disappears. An interrupted sync can be resumed with the same
+command, or use `sync --resume` to reuse the previous catalog without
+listing history again. Use `sync --force` to re-fetch every selected
+conversation, or `--workers 1` to reduce concurrent requests. On HTTP 429,
+the client waits for the server's Retry-After interval and retries; if all
+attempts fail, sync stops new requests and preserves completed snapshots.
+For a long initial backup, `sync --resume --workers 1 --wait-for-rate-limit`
+keeps retrying with additional backoff when the server remains rate-limited.
+The offline `verify` command
+checks snapshot hashes and normalized JSON against the current raw versions.
+
+The tool reads ChatGPT OAuth credentials from `~/.codex/auth.json` (or
+`--auth-file`) and sends read-only requests to `chatgpt.com`. Exported data
+does not contain the authentication headers. The product API is undocumented
+and its availability can change. Attachment references and metadata are
+retained when present in the conversation object. Attachment binaries,
+deleted or temporary chats unavailable to the catalog, and project resources
+other than conversations are outside the current backup scope.
+
+The read-only routes were independently verified against the service.
+References:
+[Alfred Codex Search](https://github.com/SwCake1/alfred-codex-search)
+and [codex-backend-sdk](https://github.com/B4PT0R/codex-backend-sdk).
+
 ## JSON Contract
 
 Extracted JSON files are expected to contain:
@@ -149,6 +211,7 @@ git status --short
 - `scripts/capture_chatgpt_tab.sh`: local macOS capture helper that saves the current browser conversation HTML into `import/`.
 - `scripts/browser_eval.js`: JXA bridge used by the capture script to run JavaScript in the active browser tab.
 - `scripts/detect_lineage.py`: detects shared message-ID prefixes and generates ContextBuilder-compatible lineage metadata.
+- `scripts/cloud_backup.py`: archives cloud conversations and their message trees using the existing Codex login.
 - `.github/workflows/release.yml`: GitHub Actions workflow that publishes minimal release bundles for `v*` tags.
 - `import/`: local runtime directory for captured ChatGPT HTML.
 - `import_json/`: local runtime directory for extracted JSON.
