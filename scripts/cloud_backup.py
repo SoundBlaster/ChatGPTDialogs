@@ -1,0 +1,565 @@
+#!/usr/bin/env python3
+"""Archive authenticated ChatGPT history locally, without a browser."""
+
+import argparse
+import base64
+import contextlib
+import datetime as dt
+import email.utils
+import fcntl
+import gzip
+import hashlib
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+
+ORIGIN = "https://chatgpt.com"
+DEFAULT_ARCHIVE = Path(__file__).resolve().parents[1] / "import" / "cloud_backup"
+DEFAULT_AUTH = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")) / "auth.json"
+
+
+class BackupError(Exception):
+    pass
+
+
+class AuthenticationError(BackupError):
+    pass
+
+
+class RequestError(BackupError):
+    def __init__(self, path, status, retry_after=None):
+        self.status = status
+        self.retry_after = retry_after
+        super().__init__(f"{path}: HTTP {status}")
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def account_scope(tokens):
+    subject = ""
+    try:
+        claims = tokens["id_token"].split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(claims + "=" * (-len(claims) % 4)))
+        subject = claims.get("sub", "")
+    except (KeyError, ValueError, IndexError, TypeError):
+        pass
+    identity = tokens["account_id"] + "\0" + (subject if isinstance(subject, str) else "")
+    return hashlib.sha256(identity.encode()).hexdigest()[:24]
+
+
+class ChatGPT:
+    def __init__(self, auth_file, wait_for_rate_limit=False):
+        self.auth_file = auth_file
+        self.wait_for_rate_limit = wait_for_rate_limit
+        self.scope, _, _ = self.credentials()
+
+    def credentials(self):
+        try:
+            tokens = json.loads(self.auth_file.read_text(encoding="utf-8"))["tokens"]
+            token, account_id = tokens["access_token"], tokens["account_id"]
+            if not isinstance(token, str) or not token or not isinstance(account_id, str) or not account_id:
+                raise ValueError
+            return account_scope(tokens), token, account_id
+        except (OSError, KeyError, TypeError, ValueError):
+            raise AuthenticationError("No ChatGPT OAuth credentials found. Run codex login or specify --auth-file.") from None
+
+    def request(self, path, **params):
+        url = ORIGIN + "/backend-api/" + path
+        if params:
+            url += "?" + urllib.parse.urlencode(params)
+        rate_retries = 0
+        transient_retries = 0
+        while True:
+            # Read again so Codex can refresh its credentials during a long
+            # backup or a server-requested pause.
+            scope, token, account_id = self.credentials()
+            if scope != self.scope:
+                raise AuthenticationError("The authenticated account changed during backup.")
+            request = urllib.request.Request(url, headers={
+                "Authorization": "Bearer " + token,
+                "ChatGPT-Account-ID": account_id,
+                "Accept": "application/json",
+                "User-Agent": "ChatGPTDialogs/1.0",
+            })
+            try:
+                with urllib.request.build_opener(NoRedirect()).open(request, timeout=60) as response:
+                    data = json.load(response)
+                if not isinstance(data, dict):
+                    raise BackupError(f"{path}: expected a JSON object")
+                return data
+            except urllib.error.HTTPError as error:
+                with contextlib.closing(error):
+                    status = error.code
+                    retry = error.headers.get("Retry-After")
+                if status == 429 and (self.wait_for_rate_limit or rate_retries < 2):
+                    delay = retry_delay(retry)
+                    if self.wait_for_rate_limit:
+                        delay = max(delay, min(900, 60 * 2 ** min(rate_retries, 4)))
+                    rate_retries += 1
+                    print(f"Rate limit reached. Waiting {delay:.0f}s before retry.", file=sys.stderr, flush=True)
+                    time.sleep(delay)
+                    continue
+                if status == 401 and transient_retries < 2:
+                    fresh_scope, fresh_token, _ = self.credentials()
+                    if fresh_scope == self.scope and fresh_token != token:
+                        transient_retries += 1
+                        continue
+                if status < 500 or transient_retries == 2:
+                    raise RequestError(path, status, retry) from None
+            except (OSError, ValueError):
+                if transient_retries == 2:
+                    raise BackupError(f"{path}: request or JSON decoding failed") from None
+            time.sleep(2 ** transient_retries)
+            transient_retries += 1
+
+    def conversation(self, conversation_id):
+        return self.request("conversation/" + str(uuid.UUID(conversation_id)))
+
+    def offset_pages(self, archived):
+        offset = 0
+        previous_ids = set()
+        while True:
+            page = self.request("conversations", offset=offset, limit=100,
+                                order="updated", is_archived=str(archived).lower())
+            items = page_items(page)
+            if not items:
+                return
+            ids = {canonical_id(item) for item in items}
+            if not ids - previous_ids:
+                raise BackupError("Conversation listing repeated a page.")
+            previous_ids.update(ids)
+            yield from items
+            offset += len(items)
+            if isinstance(page.get("total"), int) and offset >= page["total"]:
+                return
+
+    def cursor_pages(self, path, **params):
+        cursor = None
+        seen_cursors = set()
+        while True:
+            query = dict(params)
+            if cursor:
+                query["cursor"] = cursor
+            page = self.request(path, **query)
+            yield from page_items(page)
+            cursor = page.get("cursor")
+            if cursor is None or cursor == "":
+                return
+            if not isinstance(cursor, str) or not cursor or cursor in seen_cursors:
+                raise BackupError(f"{path}: invalid or repeated cursor")
+            seen_cursors.add(cursor)
+
+    def catalog(self):
+        conversations = {}
+        projects = {}
+        for archived in (False, True):
+            for row in self.offset_pages(archived):
+                conversations[canonical_id(row)] = row
+            print(f"Catalog: {len(conversations)} conversations after archived={archived}", flush=True)
+        for item in self.cursor_pages("gizmos/snorlax/sidebar", conversations_per_gizmo=0,
+                                      limit=20, owned_only="true"):
+            try:
+                project = item["gizmo"]["gizmo"]
+                project_id = project["id"]
+            except (KeyError, TypeError):
+                raise BackupError("Unrecognized project catalog item.") from None
+            if not isinstance(project_id, str) or not project_id.startswith("g-p-"):
+                continue
+            projects[project_id] = project["display"]["name"]
+            for row in self.cursor_pages("gizmos/" + urllib.parse.quote(project_id, safe="") + "/conversations",
+                                         limit=20, owned_only="true"):
+                conversations[canonical_id(row)] = row
+        print(f"Catalog: {len(conversations)} unique conversations, {len(projects)} projects", flush=True)
+        # Save only the index fields needed for a backup.
+        entries = [catalog_entry(row) for row in conversations.values()]
+        return {
+            "captured_at": utc_now(),
+            "projects": projects,
+            "conversations": sorted(entries, key=lambda row: timestamp(row["update_time"]) or 0, reverse=True),
+        }
+
+
+def page_items(page):
+    items = page.get("items")
+    if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+        raise BackupError("Unexpected catalog response.")
+    return items
+
+
+def retry_delay(value):
+    if value and value.isdigit():
+        return max(1, int(value))
+    if value:
+        try:
+            when = email.utils.parsedate_to_datetime(value)
+            return max(1, (when - dt.datetime.now(dt.timezone.utc)).total_seconds())
+        except (ValueError, TypeError, OverflowError):
+            pass
+    return 60
+
+
+def canonical_id(row):
+    try:
+        return str(uuid.UUID(row["id"]))
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise BackupError("Invalid conversation ID in catalog.") from None
+
+
+def catalog_entry(row):
+    return {
+        "id": canonical_id(row),
+        "title": row.get("title"),
+        "create_time": row.get("create_time"),
+        "update_time": row.get("update_time"),
+        "gizmo_id": row.get("gizmo_id"),
+        "is_archived": row.get("is_archived"),
+    }
+
+
+def timestamp(value):
+    if isinstance(value, (int, float)):
+        return value
+    if isinstance(value, str):
+        try:
+            return dt.datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            pass
+    return None
+
+
+def utc_now():
+    return dt.datetime.now(dt.timezone.utc).isoformat()
+
+
+def title_slug(title):
+    slug = re.sub(r"[^\w.-]+", "_", title or "", flags=re.UNICODE).strip("._-")
+    # Bound the UTF-8 byte length for filesystems with a 255-byte filename limit.
+    return slug.encode()[:150].decode("utf-8", errors="ignore") or "Conversation"
+
+
+def raw_bytes(data):
+    return json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+                      allow_nan=False).encode()
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def atomic_write(path, content):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as file:
+        temp = Path(file.name)
+        try:
+            file.write(content)
+            file.flush()
+            os.fsync(file.fileno())
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def write_json(path, value):
+    atomic_write(path, (json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode())
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def active_branch(data):
+    mapping = data.get("mapping")
+    current = data.get("current_node")
+    if not isinstance(mapping, dict):
+        raise BackupError("Conversation response has no valid message tree.")
+    if current is None and not any(node.get("message") for node in mapping.values()):
+        return iter(())
+    if current not in mapping:
+        raise BackupError("Conversation response has no valid message tree or current node.")
+    branch = []
+    seen = set()
+    while current is not None:
+        if current in seen or current not in mapping:
+            raise BackupError("Conversation contains an invalid parent chain.")
+        seen.add(current)
+        node = mapping[current]
+        if not isinstance(node, dict):
+            raise BackupError("Conversation contains an invalid node.")
+        branch.append(node)
+        current = node.get("parent")
+    return reversed(branch)
+
+
+def message_text(content):
+    parts = content.get("parts")
+    if isinstance(parts, list):
+        text = []
+        for part in parts:
+            if isinstance(part, str):
+                text.append(part)
+            elif isinstance(part, dict):
+                if isinstance(part.get("text"), str):
+                    text.append(part["text"])
+                else:
+                    text.append("[" + str(part.get("content_type") or "structured content") + "]")
+        return "\n\n".join(part for part in text if part)
+    if isinstance(content.get("text"), str):
+        return content["text"]
+    return ""
+
+
+def normalize(data, source_file):
+    messages = []
+    for node in active_branch(data):
+        message = node.get("message") or {}
+        role = (message.get("author") or {}).get("role")
+        metadata = message.get("metadata") or {}
+        content = message.get("content") or {}
+        if role not in ("user", "assistant") or message.get("recipient") not in (None, "all"):
+            continue
+        if metadata.get("is_visually_hidden_from_conversation") or metadata.get("is_message_fragment"):
+            continue
+        if content.get("content_type") not in ("text", "multimodal_text", "code"):
+            continue
+        text = message_text(content)
+        if not text:
+            continue
+        message_id = message.get("id") or node["id"]
+        messages.append({
+            "role": role,
+            "content": text,
+            "message_id": message_id,
+            "turn_id": metadata.get("turn_id") or metadata.get("turn_exchange_id") or message_id,
+            "source": "chatgpt-cloud",
+            "create_time": message.get("create_time"),
+        })
+    return {
+        "title": (data.get("title") or "Conversation").strip() or "Conversation",
+        "source_file": str(source_file.resolve()),
+        "message_count": len(messages),
+        "messages": messages,
+        "source_url": ORIGIN + "/c/" + data["conversation_id"],
+        "conversation_id": data["conversation_id"],
+        "create_time": data.get("create_time"),
+        "update_time": data.get("update_time"),
+        "gizmo_id": data.get("gizmo_id"),
+        "is_archived": data.get("is_archived"),
+    }
+
+
+class Archive:
+    def __init__(self, root):
+        self.root = root.resolve()
+
+    @contextlib.contextmanager
+    def locked(self):
+        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with (self.root / ".lock").open("a") as lock:
+            os.chmod(lock.name, 0o600)
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise BackupError("Another backup process is using this archive.") from None
+            yield
+
+    def state_path(self, conversation_id):
+        return self.root / "state" / (conversation_id + ".json")
+
+    def read_state(self, conversation_id):
+        path = self.state_path(conversation_id)
+        return read_json(path) if path.is_file() else None
+
+    def current(self, row):
+        state = self.read_state(row["id"])
+        if not state:
+            return False
+        remote = timestamp(row["update_time"])
+        local = timestamp(state["update_time"])
+        if remote is None or local is None or remote > local + 0.000001:
+            return False
+        if (row.get("title") or "").strip() != state["title"]:
+            return False
+        if row.get("is_archived") != state["is_archived"] or row.get("gizmo_id") != state["gizmo_id"]:
+            return False
+        return (self.root / state["raw"]).is_file() and (self.root / state["dialog"]).is_file()
+
+    def save(self, conversation_id, data):
+        if data.get("conversation_id") != conversation_id:
+            raise BackupError("Conversation response ID differs from the requested ID.")
+        payload = raw_bytes(data)
+        checksum = digest(payload)
+        raw = self.root / "raw" / conversation_id / (checksum + ".json.gz")
+        if not raw.exists():
+            atomic_write(raw, gzip.compress(payload, mtime=0))
+        elif digest(gzip.decompress(raw.read_bytes())) != checksum:
+            raise BackupError("Existing raw snapshot is corrupted.")
+        normalized = normalize(data, raw)
+        state = self.read_state(conversation_id)
+        filename = title_slug(normalized["title"]) + "--" + conversation_id + ".json"
+        destination = self.root / (state["dialog"] if state else "dialogs/" + filename)
+        write_json(destination, normalized)
+        write_json(self.state_path(conversation_id), {
+            "conversation_id": conversation_id,
+            "title": normalized["title"],
+            "update_time": normalized["update_time"],
+            "is_archived": normalized["is_archived"],
+            "gizmo_id": normalized["gizmo_id"],
+            "raw": str(raw.relative_to(self.root)),
+            "dialog": str(destination.relative_to(self.root)),
+            "sha256": checksum,
+            "saved_at": utc_now(),
+        })
+        return normalized["message_count"], len(data["mapping"])
+
+    def verify(self):
+        versions = 0
+        raw_ids = set()
+        for path in sorted((self.root / "raw").glob("*/*.json.gz")):
+            payload = gzip.decompress(path.read_bytes())
+            checksum = path.name.removesuffix(".json.gz")
+            if digest(payload) != checksum or json.loads(payload).get("conversation_id") != path.parent.name:
+                raise BackupError(f"Corrupt snapshot: {path.relative_to(self.root)}")
+            raw_ids.add(path.parent.name)
+            versions += 1
+        conversations = 0
+        for path in sorted((self.root / "state").glob("*.json")):
+            state = read_json(path)
+            if state["conversation_id"] != path.stem:
+                raise BackupError(f"Invalid conversation state: {path.name}")
+            raw = self.root / state["raw"]
+            payload = gzip.decompress(raw.read_bytes())
+            if digest(payload) != state["sha256"]:
+                raise BackupError(f"Checksum mismatch: {path.name}")
+            expected = normalize(json.loads(payload), raw)
+            dialog = read_json(self.root / state["dialog"])
+            # A backup can be moved to another drive. The original absolute
+            # source path is provenance, while the raw snapshot remains local.
+            source_file = dialog.get("source_file")
+            if not isinstance(source_file, str) or not source_file.endswith(state["raw"]):
+                raise BackupError(f"Invalid source reference: {path.name}")
+            expected["source_file"] = source_file
+            if dialog != expected:
+                raise BackupError(f"Normalized JSON mismatch: {path.name}")
+            raw_ids.discard(state["conversation_id"])
+            conversations += 1
+        print(f"Verified {conversations} conversations and {versions} raw versions in {self.root}")
+        if raw_ids:
+            raise BackupError(f"{len(raw_ids)} conversation(s) have raw data but no completed state. Re-run sync.")
+        return conversations, versions
+
+
+def fetch_one(client, archive, conversation_id):
+    return archive.save(conversation_id, client.conversation(conversation_id))
+
+
+def sync(client, archive, catalog, limit, force, workers):
+    rows = catalog["conversations"][:limit] if limit is not None else catalog["conversations"]
+    pending = [row for row in rows if force or not archive.current(row)]
+    print(f"Sync: {len(rows)} selected, {len(rows) - len(pending)} unchanged, {len(pending)} to fetch", flush=True)
+    succeeded = 0
+    failed = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        # Submit at most one batch. Authentication or rate-limit failures stop
+        # further requests; successful in-flight downloads are still saved.
+        for start in range(0, len(pending), workers):
+            batch = pending[start:start + workers]
+            futures = [(row["id"], pool.submit(fetch_one, client, archive, row["id"])) for row in batch]
+            stop = False
+            for conversation_id, future in futures:
+                try:
+                    future.result()
+                    succeeded += 1
+                except (BackupError, OSError, ValueError, KeyError, TypeError) as error:
+                    failed.append(conversation_id)
+                    print(f"Failed {conversation_id}: {error}", file=sys.stderr, flush=True)
+                    if isinstance(error, AuthenticationError):
+                        stop = True
+                    if isinstance(error, RequestError) and error.status in (401, 403, 429):
+                        stop = True
+                        if error.status == 429:
+                            retry = error.retry_after
+                            delay = f" Retry after {retry} seconds." if retry and retry.isdigit() else ""
+                            print("Rate limit reached; retry later to resume." + delay,
+                                  file=sys.stderr, flush=True)
+            if succeeded % 25 < workers or stop or start + workers >= len(pending):
+                print(f"Sync: {succeeded} saved, {len(failed)} failed, {len(pending) - start - len(batch)} remaining", flush=True)
+            if stop:
+                break
+    print(f"Finished: {succeeded} saved, {len(rows) - len(pending)} unchanged, {len(failed)} failed, "
+          f"{len(pending) - succeeded - len(failed)} unattempted", flush=True)
+    return succeeded == len(pending)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--archive-dir", type=Path, default=DEFAULT_ARCHIVE)
+    parser.add_argument("--auth-file", type=Path, default=DEFAULT_AUTH)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("catalog", help="Save the available conversation/project index")
+    fetch = commands.add_parser("fetch", help="Download a single conversation")
+    fetch.add_argument("conversation_id", type=uuid.UUID)
+    synchronize = commands.add_parser("sync", help="Save new and changed conversations")
+    synchronize.add_argument("--limit", type=int, help="Select only the newest N conversations")
+    synchronize.add_argument("--force", action="store_true", help="Re-fetch even unchanged conversations")
+    synchronize.add_argument("--resume", action="store_true", help="Use the existing catalog without re-listing")
+    synchronize.add_argument("--wait-for-rate-limit", action="store_true",
+                             help="Continue waiting and retrying if server rate limits persist")
+    synchronize.add_argument("--workers", type=int, choices=range(1, 9), default=4)
+    commands.add_parser("verify", help="Check every local archive without using the network")
+    args = parser.parse_args()
+    os.umask(0o077)
+    try:
+        if args.command == "verify":
+            roots = {path.parent for path in args.archive_dir.glob("*/state")}
+            roots.update(path.parent for path in args.archive_dir.glob("*/raw"))
+            archives = [Archive(root) for root in sorted(roots)]
+            if not archives:
+                raise BackupError("No local conversation archive found.")
+            for archive in archives:
+                with archive.locked():
+                    archive.verify()
+            return 0
+        if args.command == "sync" and args.limit is not None and args.limit < 1:
+            parser.error("--limit must be positive")
+        client = ChatGPT(args.auth_file, wait_for_rate_limit=args.command == "sync" and args.wait_for_rate_limit)
+        archive = Archive(args.archive_dir / client.scope)
+        print(f"Archive: {archive.root}", flush=True)
+        with archive.locked():
+            if args.command == "fetch":
+                messages, nodes = fetch_one(client, archive, str(args.conversation_id))
+                print(f"Saved {messages} visible messages and {nodes} raw tree nodes")
+                return 0
+            catalog_path = archive.root / "catalog.json"
+            if args.command == "sync" and args.resume:
+                if not catalog_path.is_file():
+                    raise BackupError("No previous catalog. Run sync without --resume.")
+                catalog = read_json(catalog_path)
+            else:
+                catalog = client.catalog()
+                write_json(catalog_path, catalog)
+            if args.command == "catalog":
+                return 0
+            return 0 if sync(client, archive, catalog, args.limit, args.force, args.workers) else 1
+    except (BackupError, OSError, ValueError, KeyError, TypeError) as error:
+        print(f"Backup error: {error}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("Interrupted. Completed snapshots have been preserved.", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
