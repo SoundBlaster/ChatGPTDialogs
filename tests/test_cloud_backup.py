@@ -1,3 +1,4 @@
+import base64
 import gzip
 import io
 import json
@@ -7,6 +8,7 @@ import urllib.error
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from scripts import cloud_backup as backup
 from scripts.cloud_backup import Archive, BackupError, ChatGPT, normalize, raw_bytes
 
 
@@ -96,6 +98,101 @@ class TestCloudBackup(unittest.TestCase):
             self.assertFalse(archive.current(row))
             archive.save(CONVERSATION_ID, data)
             self.assertEqual(archive.verify(), (1, 2))
+
+    def test_listing_can_advance_while_detail_timestamp_is_still_ahead(self):
+        with tempfile.TemporaryDirectory() as folder:
+            archive = Archive(Path(folder))
+            data = conversation()
+            row = backup.catalog_entry(dict(data, id=CONVERSATION_ID))
+            row["update_time"] -= 60
+            archive.save(CONVERSATION_ID, data)
+            self.assertTrue(archive.current(row, record_baseline=True))
+            row["update_time"] += 10
+            self.assertFalse(archive.current(row))
+            original = archive.read_state(CONVERSATION_ID)
+            with self.assertRaises(BackupError):
+                archive.save(CONVERSATION_ID, data, data["update_time"] + 10)
+            self.assertEqual(archive.read_state(CONVERSATION_ID), original)
+            archive.save(CONVERSATION_ID, data, row["update_time"])
+            self.assertTrue(archive.current(row))
+
+    def test_sync_replaces_only_changed_search_branch_and_recovers(self):
+        with tempfile.TemporaryDirectory() as folder:
+            archive = Archive(Path(folder) / "scope")
+            client = Mock(scope="scope")
+            first = conversation()
+            other = conversation()
+            other["conversation_id"] = "22345678-1234-1234-1234-123456789abc"
+            other["title"] = "Separate"
+            other["current_node"] = "user"
+            ids = [CONVERSATION_ID, other["conversation_id"]]
+            records = dict(zip(ids, [first, other]))
+            client.conversation.side_effect = records.__getitem__
+            client.catalog.side_effect = lambda: {
+                "projects": {},
+                "conversations": [backup.catalog_entry(dict(data, id=cid))
+                                  for cid, data in records.items()],
+            }
+            output = archive.root / backup.SEARCH_PATH
+
+            def run(*args):
+                with patch("sys.argv", ["cloud_backup", "--archive-dir", folder, *args]):
+                    with patch.object(backup, "ChatGPT", return_value=client):
+                        return backup.main()
+
+            self.assertEqual(run("sync"), 0)
+            before = backup.cached_fragments(output.read_bytes())
+            self.assertEqual(set(before), set(ids))
+            old = archive.read_state(CONVERSATION_ID)
+            first["update_time"] += 1
+            first["current_node"] = "alternate"
+            first["title"] = "Новый заголовок"
+            self.assertEqual(run("sync"), 0)
+            self.assertEqual(client.conversation.call_count, 3)
+            after = backup.cached_fragments(output.read_bytes())
+            self.assertEqual(before[ids[1]], after[ids[1]])
+            self.assertNotEqual(before[ids[0]], after[ids[0]])
+            _, _, rows, postings = json.loads(gzip.decompress(base64.b64decode(after[ids[0]][1])))
+            self.assertEqual(rows[0][1], first["title"])
+            self.assertEqual(rows[-1][1], "Previous answer")
+            self.assertNotIn("current", postings)
+            self.assertEqual(postings["previous"], [2])
+            self.assertTrue((archive.root / old["raw"]).is_file())
+            modified = output.stat().st_mtime_ns
+            with patch.object(backup, "search_fragment", side_effect=AssertionError):
+                self.assertEqual(run("sync"), 0)
+                self.assertEqual(run("sync", "--force"), 0)
+            self.assertEqual(output.stat().st_mtime_ns, modified)
+            self.assertEqual(client.conversation.call_count, 5)
+
+            # One failed download must not hide a successfully appended reply.
+            first["mapping"]["follow"] = node("follow", "alternate", "user", ["Уточнение"])
+            first["current_node"] = "follow"
+            first["update_time"] += 1
+            other["update_time"] += 1
+            client.conversation.side_effect = lambda cid: first if cid == ids[0] else {}
+            self.assertEqual(run("sync", "--workers", "1"), 1)
+            partial = backup.cached_fragments(output.read_bytes())
+            self.assertEqual(partial[ids[1]], before[ids[1]])
+            self.assertIn("уточнение", json.loads(gzip.decompress(base64.b64decode(partial[ids[0]][1])))[3])
+            client.conversation.side_effect = records.__getitem__
+            self.assertEqual(run("sync", "--resume"), 0)
+            self.assertEqual(archive.verify(), (2, 5))
+
+    def test_fetch_and_offline_index(self):
+        with tempfile.TemporaryDirectory() as folder:
+            client = Mock(scope="scope")
+            client.conversation.return_value = conversation()
+            args = ["cloud_backup", "--archive-dir", folder]
+            with patch.object(backup, "ChatGPT", return_value=client):
+                with patch("sys.argv", args + ["fetch", CONVERSATION_ID]):
+                    self.assertEqual(backup.main(), 0)
+            page = Path(folder) / "scope" / backup.SEARCH_PATH
+            expected = page.read_bytes()
+            page.unlink()
+            with patch("sys.argv", args + ["index"]):
+                self.assertEqual(backup.main(), 0)
+            self.assertEqual(page.read_bytes(), expected)
 
     def test_raw_survives_failed_normalization(self):
         with tempfile.TemporaryDirectory() as directory:

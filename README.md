@@ -109,6 +109,7 @@ codex login status
 python3 scripts/cloud_backup.py catalog
 python3 scripts/cloud_backup.py fetch <conversation-uuid>
 python3 scripts/cloud_backup.py sync
+python3 scripts/cloud_backup.py index  # optional offline repair or migration
 python3 scripts/cloud_backup.py verify
 ```
 
@@ -130,10 +131,31 @@ used for each authenticated account. It contains:
   timestamps, and tool and attachment metadata;
 - `dialogs/` with normalized JSON for the visible current branch, compatible
   with ContextBuilder and `scripts/detect_lineage.py`;
-- `state/` with the last completed snapshot for each conversation.
+- `state/` with the last completed snapshot for each conversation;
+- `Поиск.html` with local full-text search and the visible messages of each
+  saved conversation. This private file contains the searchable archive.
+
+Open `Поиск.html` in a current version of Safari or Chrome. Type word prefixes
+or wrap a phrase in double quotes. Terms must occur together in a single
+message or title. Filter by project or author and use the arrows to jump
+between matching messages. Reload an open tab after syncing.
+
+Every `sync` (including `--resume` and partial downloads) and successful
+`fetch` updates the offline page under the archive lock. Each dialog has its
+own compressed postings and text inside the page. Changed dialogs replace their
+previous searchable branch. Unchanged fragments are reused when publishing
+the single HTML file. An unchanged run skips the write. The first run with an
+older archive builds this format once. The offline `index` command also repairs
+a missing page without making requests. Search covers all completed local
+snapshots, including conversations that have disappeared from the catalog.
+The active branch of the latest version is searchable for each conversation.
 
 `sync` refreshes the catalog and downloads conversations that are new or
-updated. Previous raw versions are retained even when the cloud conversation
+updated. Sync compares the catalog timestamp with the prior listing recorded
+for each saved conversation because detail timestamps can run ahead of the
+catalog. A response older than the requested catalog revision is rejected for
+retry. Changes that leave all catalog fields identical require `sync --force`.
+Previous raw versions are retained even when the cloud conversation
 changes or disappears. An interrupted sync can be resumed with the same
 command, or use `sync --resume` to reuse the previous catalog without
 listing history again. Use `sync --force` to re-fetch every selected

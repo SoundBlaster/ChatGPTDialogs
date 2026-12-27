@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'">
+<title>Поиск по перепискам ChatGPT</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#faf9f6;color:#202925;font:15px/1.55 system-ui,sans-serif}
+header{padding:18px 3vw 14px;border-bottom:1px solid #dbdfd9;background:white}
+h1{margin:0 0 10px;font-size:21px;letter-spacing:-.45px}
+form,nav{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+input,select,button,a{font:inherit;color:inherit}
+input,select,button{border:1px solid #c8cfc9;border-radius:8px;background:white;padding:8px 12px;min-width:0}
+input{flex:1 1 360px}select{max-width:45%}button{cursor:pointer}button:disabled{opacity:.45}
+small,#summary{color:#596760;font-size:13px}#summary{margin-top:9px}
+main{display:grid;grid-template-columns:minmax(300px,34%) 1fr;min-height:0;flex:1}
+body{height:100dvh;display:flex;flex-direction:column}
+aside,article{overflow:auto;overflow-wrap:anywhere}aside{border-right:1px solid #dbdfd9;background:white}
+aside button{display:block;width:100%;text-align:left;border:0;border-radius:0;border-bottom:1px solid #e5e8e3;padding:15px 20px}
+aside button:hover,aside button[aria-current=true]{background:#e1f1e9}
+aside small,aside b,aside span{display:block}aside span{margin-top:6px;font-size:14px}
+article{padding:0 3vw 45px}nav{position:sticky;top:0;background:#faf9f6;padding:12px 0;border-bottom:1px solid #ddd}
+nav button{padding:4px 11px}a{color:#116550;margin-left:auto}h2{line-height:1.25;font-size:23px}
+section{white-space:pre-wrap;margin:17px 0;padding:12px 16px;scroll-margin-top:86px}
+section.user{background:#e9efeb;border-radius:12px}section small{display:block;margin-bottom:6px;font-weight:600}
+mark{background:#ffe096;color:#24221d;border-radius:2px}section.focus{box-shadow:inset 3px 0 #187555}
+@media(max-width:740px){main{grid-template-columns:1fr;grid-template-rows:34% 1fr}aside{border-bottom:1px solid #bbb}header{padding:10px}h1{font-size:18px}nav{font-size:13px}}
+</style>
+<header><h1>Поиск по перепискам ChatGPT</h1>
+<form id="controls"><input id="query" type="search" placeholder='Слова или "точная фраза"' aria-label="Поиск" autofocus>
+<select id="project" aria-label="Проект"><option value="">Все проекты</option></select>
+<select id="role" aria-label="Автор"><option value="">Все сообщения</option><option value="user">Мои сообщения</option><option value="assistant">Ответы ChatGPT</option><option value="title">Заголовки</option></select></form>
+<div id="summary" role="status">Открываю локальный индекс…</div></header>
+<main><aside id="list"></aside><article id="reader"></article></main>
+<script>
+const el=id=>document.getElementById(id);
+const make=(tag,value)=>{const n=document.createElement(tag);n.textContent=value;return n};
+const lower=s=>s.toLowerCase().replaceAll('ё','е');
+const words=s=>lower(s).match(/[\p{L}\p{N}]+/gu)||[];
+let dialogs,rows,index,keys,pattern;
+function matches(q){
+ const phrases=Array.from(q.matchAll(/"([^"]+)"/g),m=>lower(m[1]));
+ const terms=[...new Set(words(q))];
+ const sets=terms.map(term=>{
+   let left=0,right=keys.length;
+   while(left<right){let mid=(left+right)>>1;if(keys[mid]<term)left=mid+1;else right=mid}
+   const ids=new Set();
+   for(let i=left;i<keys.length&&keys[i].startsWith(term);i++)for(const id of index[keys[i]])ids.add(id);
+   return ids;
+ }).sort((a,b)=>a.size-b.size);
+ const found=new Map();
+ for(const id of (sets.length?sets[0]:rows.keys())){
+   const [d,role,body]=rows[id];
+   if(el('project').value&&dialogs[d][2]!==el('project').value)continue;
+   if(el('role').value&&role!==el('role').value)continue;
+   if(!sets.every(s=>s.has(id))||!phrases.every(p=>lower(body).includes(p)))continue;
+   if(!found.has(d))found.set(d,[]);
+   found.get(d).push(id);
+ }
+ return [...found].sort(([a],[b])=>dialogs[b][3]-dialogs[a][3]||dialogs[a][1].localeCompare(dialogs[b][1]));
+}
+function highlight(node,value){
+ if(!pattern){node.textContent=value;return}
+ let start=0;
+ for(const m of value.matchAll(pattern)){
+   node.append(value.slice(start,m.index),make('mark',m[0]));start=m.index+m[0].length;
+ }
+ node.append(value.slice(start));
+}
+function openDialog(d,hits,button){
+ const [title,id,project,date,start,end]=dialogs[d], reader=el('reader');
+ el('list').querySelector('[aria-current]')?.removeAttribute('aria-current');
+ button.setAttribute('aria-current','true');
+ const nav=make('nav',''),link=make('a','Открыть в ChatGPT ↗');
+ link.href='https://chatgpt.com/c/'+encodeURIComponent(id);link.target='_blank';link.rel='noopener noreferrer';
+ const heading=make('h2','');highlight(heading,title);
+ reader.replaceChildren(nav,heading,make('small',project+' · '+(end-start-1)+' сообщений'));
+ const nodes=new Map([[start,heading]]);
+ for(let i=start+1;i<end;i++){
+   const [,role,body]=rows[i],part=make('section',''),content=make('div','');
+   part.className=role;part.append(make('small',role==='user'?'Вы':'ChatGPT'),content);
+   highlight(content,body);reader.append(part);nodes.set(i,part);
+ }
+ reader.scrollTop=0;
+ if(pattern&&hits.length){
+   let position=0;
+   const count=make('small','');
+   function move(step){
+     nodes.get(hits[position]).classList.remove('focus');
+     position=(position+step+hits.length)%hits.length;
+     const target=nodes.get(hits[position]);target.classList.add('focus');
+     count.textContent=(position+1)+' из '+hits.length;
+     if(hits[position]===start)reader.scrollTop=0;
+     else reader.scrollTop=target.offsetTop-reader.offsetTop-nav.offsetHeight-12;
+   }
+   for(const step of [-1,1]){
+     const b=make('button',step<0?'↑':'↓');b.onclick=()=>move(step);b.disabled=hits.length===1;nav.append(b);
+   }
+   nav.append(count);nav.append(link);move(0);
+ }else nav.append(link);
+}
+function search(){
+ const q=el('query').value.trim(), t=performance.now(),results=matches(q);
+ const millis=performance.now()-t;
+ const terms=[...new Set(words(q))].sort((a,b)=>b.length-a.length);
+ pattern=terms.length?new RegExp('(?<![\\p{L}\\p{N}])(?:'+terms.join('|').replaceAll('е','[её]')+')','giu'):null;
+ el('summary').textContent=results.length+' из '+dialogs.length+' диалогов · '+(rows.length-dialogs.length).toLocaleString('ru')+' сообщений в архиве · поиск '+millis.toFixed(1)+' мс';
+ const list=el('list');list.replaceChildren();list.scrollTop=0;el('reader').replaceChildren();
+ if(!results.length){list.append(make('section','Совпадений нет'));return}
+ for(const [d,hits] of results){
+   const [title,,project,date,start]=dialogs[d],button=make('button',''),name=make('b','');
+   highlight(name,title);button.append(name,make('small',project+' · '+new Date(date*1000).toLocaleDateString('ru')));
+   if(pattern){
+     const row=hits.find(i=>i!==start);
+     if(row!==undefined){
+       const value=rows[row][2],pos=Math.max(0,value.search(pattern)-52),excerpt=make('span','');
+       highlight(excerpt,(pos?'… ':'')+value.slice(pos,pos+170)+(value.length>pos+170?'…':''));button.append(excerpt);
+     }
+   }
+   button.onclick=()=>openDialog(d,hits,button);list.append(button);
+ }
+ list.firstChild.click();
+}
+async function init(){
+ dialogs=[];rows=[];index=Object.create(null);
+ const parts=JSON.parse(el('data').textContent);
+ async function decode([id,signature,packed]){
+   const bytes=Uint8Array.from(atob(packed),ch=>ch.charCodeAt(0));
+   const stream=new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+   const [project,date,messages,postings]=await new Response(stream).json();
+   const start=rows.length,d=dialogs.length;
+   for(const [role,body] of messages)rows.push([d,role,body]);
+   dialogs.push([messages[0][1],id,project,date,start,rows.length]);
+   for(const [word,offsets] of Object.entries(postings)){
+     const ids=index[word]??=[];
+     for(const offset of offsets)ids.push(start+offset);
+   }
+ }
+ for(let i=0;i<parts.length;i+=24)await Promise.all(parts.slice(i,i+24).map(decode));
+ keys=Object.keys(index).sort();
+ for(const p of [...new Set(dialogs.map(d=>d[2]))].sort((a,b)=>a.localeCompare(b,'ru')))el('project').add(new Option(p,p));
+ let timer;el('controls').onsubmit=e=>{e.preventDefault();clearTimeout(timer);search()};
+ el('query').oninput=()=>{clearTimeout(timer);timer=setTimeout(search,130)};
+ el('project').onchange=el('role').onchange=search;
+ search();
+}
+window.addEventListener('DOMContentLoaded',()=>init().catch(()=>el('summary').textContent='Ошибка загрузки индекса. Откройте файл в актуальной версии Safari или Chrome.'));
+</script><script id="data" type="application/json">SEARCH_DATA</script></html>

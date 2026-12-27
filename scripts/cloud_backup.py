@@ -19,6 +19,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -272,8 +273,11 @@ def atomic_write(path, content):
             temp.unlink(missing_ok=True)
 
 
-def write_json(path, value):
-    atomic_write(path, (json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode())
+def write_json(path, value, *, skip_identical=False):
+    content = (json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode()
+    if skip_identical and path.is_file() and path.read_bytes() == content:
+        return
+    atomic_write(path, content)
 
 
 def read_json(path):
@@ -375,6 +379,10 @@ class Archive:
                 raise BackupError("Another backup process is using this archive.") from None
             yield
 
+    def projects(self):
+        path = self.root / "catalog.json"
+        return read_json(path).get("projects", {}) if path.is_file() else {}
+
     def state_path(self, conversation_id):
         return self.root / "state" / (conversation_id + ".json")
 
@@ -382,7 +390,7 @@ class Archive:
         path = self.state_path(conversation_id)
         return read_json(path) if path.is_file() else None
 
-    def current(self, row):
+    def current(self, row, *, record_baseline=False):
         state = self.read_state(row["id"])
         if not state:
             return False
@@ -390,15 +398,27 @@ class Archive:
         local = timestamp(state["update_time"])
         if remote is None or local is None or remote > local + 0.000001:
             return False
-        if (row.get("title") or "").strip() != state["title"]:
+        # Detail and listing timestamps can differ by days. Compare successive
+        # listings as well, so a newer catalog entry below local is detected.
+        if "catalog_time" in state and remote != state["catalog_time"]:
+            return False
+        if ((row.get("title") or "").strip() or "Conversation") != state["title"]:
             return False
         if row.get("is_archived") != state["is_archived"] or row.get("gizmo_id") != state["gizmo_id"]:
             return False
-        return (self.root / state["raw"]).is_file() and (self.root / state["dialog"]).is_file()
+        if not ((self.root / state["raw"]).is_file() and (self.root / state["dialog"]).is_file()):
+            return False
+        if record_baseline and "catalog_time" not in state:
+            state["catalog_time"] = remote
+            write_json(self.state_path(row["id"]), state)
+        return True
 
-    def save(self, conversation_id, data):
+    def save(self, conversation_id, data, catalog_time=None):
         if data.get("conversation_id") != conversation_id:
             raise BackupError("Conversation response ID differs from the requested ID.")
+        detail_time = timestamp(data.get("update_time"))
+        if catalog_time is not None and (detail_time is None or detail_time + 0.000001 < catalog_time):
+            raise BackupError("Conversation response predates its catalog entry. Retry sync.")
         payload = raw_bytes(data)
         checksum = digest(payload)
         raw = self.root / "raw" / conversation_id / (checksum + ".json.gz")
@@ -410,11 +430,14 @@ class Archive:
         state = self.read_state(conversation_id)
         filename = title_slug(normalized["title"]) + "--" + conversation_id + ".json"
         destination = self.root / (state["dialog"] if state else "dialogs/" + filename)
-        write_json(destination, normalized)
+        # A forced refresh of identical data should preserve the existing
+        # normalized file and its cached search fragment.
+        write_json(destination, normalized, skip_identical=True)
         write_json(self.state_path(conversation_id), {
             "conversation_id": conversation_id,
             "title": normalized["title"],
             "update_time": normalized["update_time"],
+            **({"catalog_time": catalog_time} if catalog_time is not None else {}),
             "is_archived": normalized["is_archived"],
             "gizmo_id": normalized["gizmo_id"],
             "raw": str(raw.relative_to(self.root)),
@@ -461,13 +484,78 @@ class Archive:
         return conversations, versions
 
 
-def fetch_one(client, archive, conversation_id):
-    return archive.save(conversation_id, client.conversation(conversation_id))
+SEARCH_PATH = "Поиск.html"
+SEARCH_MARKER = b'<script id="data" type="application/json">'
+WORD = re.compile(r"[^\W_]+")
+
+
+def search_fragment(dialog, project):
+    rows = [["title", dialog["title"]]]
+    rows.extend([message["role"], message["content"]] for message in dialog["messages"])
+    postings = defaultdict(list)
+    for offset, (_, body) in enumerate(rows):
+        for word in set(WORD.findall(body.lower().replace("ё", "е"))):
+            postings[word].append(offset)
+    data = raw_bytes([project, timestamp(dialog.get("update_time")), rows, postings])
+    return base64.b64encode(gzip.compress(data, compresslevel=5, mtime=0)).decode("ascii")
+
+
+def cached_fragments(page):
+    # Only reuse data, never executable HTML from a previous export.
+    payload = page.partition(SEARCH_MARKER)[2].partition(b"</script>")[0]
+    if not payload:
+        return {}
+    try:
+        return {cid: (key, block) for cid, key, block in json.loads(payload)
+                if isinstance(block, str) and re.fullmatch(r"[A-Za-z0-9+/]+=*", block)}
+    except (TypeError, ValueError):
+        return {}
+
+
+def update_search(archive, projects):
+    output = archive.root / SEARCH_PATH
+    previous = output.read_bytes() if output.is_file() else b""
+    cached = cached_fragments(previous)
+    fragments = []
+    changed = 0
+    for path in sorted((archive.root / "state").glob("*.json")):
+        state = read_json(path)
+        cid = state["conversation_id"]
+        if cid != path.stem:
+            raise BackupError(f"Invalid conversation state: {path.name}")
+        project_id = state.get("gizmo_id")
+        project = projects.get(project_id) or ("Другие GPT" if project_id else "Без проекта")
+        source = archive.root / state["dialog"]
+        stat = source.stat()
+        signature = raw_bytes([1, state["sha256"], stat.st_mtime_ns, stat.st_size, project])
+        key, block = cached.get(cid, (None, ""))
+        if key != digest(signature + block.encode()):
+            dialog = read_json(source)
+            if (dialog["conversation_id"] != cid or dialog["message_count"] != len(dialog["messages"])
+                    or not dialog["source_file"].endswith(state["raw"])):
+                raise BackupError(f"Dialog differs from completed snapshot: {cid}")
+            block = search_fragment(dialog, project)
+            key = digest(signature + block.encode())
+            changed += 1
+        fragments.append([str(uuid.UUID(cid)), key, block])
+
+    # file:// readers need a single self-contained page. Copy unchanged
+    # compressed indexes verbatim and publish the entire page atomically.
+    template = Path(__file__).with_name("cloud_search.html").read_bytes()
+    page = template.replace(b"SEARCH_DATA", raw_bytes(fragments))
+    if page != previous:
+        atomic_write(output, page)
+    print(f"Search: {changed} indexed, {len(fragments) - changed} reused in {output}", flush=True)
+    return changed
+
+
+def fetch_one(client, archive, conversation_id, catalog_time=None):
+    return archive.save(conversation_id, client.conversation(conversation_id), catalog_time)
 
 
 def sync(client, archive, catalog, limit, force, workers):
     rows = catalog["conversations"][:limit] if limit is not None else catalog["conversations"]
-    pending = [row for row in rows if force or not archive.current(row)]
+    pending = [row for row in rows if force or not archive.current(row, record_baseline=True)]
     print(f"Sync: {len(rows)} selected, {len(rows) - len(pending)} unchanged, {len(pending)} to fetch", flush=True)
     succeeded = 0
     failed = []
@@ -476,7 +564,8 @@ def sync(client, archive, catalog, limit, force, workers):
         # further requests; successful in-flight downloads are still saved.
         for start in range(0, len(pending), workers):
             batch = pending[start:start + workers]
-            futures = [(row["id"], pool.submit(fetch_one, client, archive, row["id"])) for row in batch]
+            futures = [(row["id"], pool.submit(fetch_one, client, archive, row["id"],
+                                               timestamp(row["update_time"]))) for row in batch]
             stop = False
             for conversation_id, future in futures:
                 try:
@@ -518,11 +607,12 @@ def main():
     synchronize.add_argument("--wait-for-rate-limit", action="store_true",
                              help="Continue waiting and retrying if server rate limits persist")
     synchronize.add_argument("--workers", type=int, choices=range(1, 9), default=4)
+    commands.add_parser("index", help="Update offline search from saved dialogs")
     commands.add_parser("verify", help="Check every local archive without using the network")
     args = parser.parse_args()
     os.umask(0o077)
     try:
-        if args.command == "verify":
+        if args.command in ("verify", "index"):
             roots = {path.parent for path in args.archive_dir.glob("*/state")}
             roots.update(path.parent for path in args.archive_dir.glob("*/raw"))
             archives = [Archive(root) for root in sorted(roots)]
@@ -530,7 +620,10 @@ def main():
                 raise BackupError("No local conversation archive found.")
             for archive in archives:
                 with archive.locked():
-                    archive.verify()
+                    if args.command == "verify":
+                        archive.verify()
+                    else:
+                        update_search(archive, archive.projects())
             return 0
         if args.command == "sync" and args.limit is not None and args.limit < 1:
             parser.error("--limit must be positive")
@@ -540,6 +633,7 @@ def main():
         with archive.locked():
             if args.command == "fetch":
                 messages, nodes = fetch_one(client, archive, str(args.conversation_id))
+                update_search(archive, archive.projects())
                 print(f"Saved {messages} visible messages and {nodes} raw tree nodes")
                 return 0
             catalog_path = archive.root / "catalog.json"
@@ -552,7 +646,11 @@ def main():
                 write_json(catalog_path, catalog)
             if args.command == "catalog":
                 return 0
-            return 0 if sync(client, archive, catalog, args.limit, args.force, args.workers) else 1
+            try:
+                success = sync(client, archive, catalog, args.limit, args.force, args.workers)
+            finally:
+                update_search(archive, catalog.get("projects", {}))
+            return 0 if success else 1
     except (BackupError, OSError, ValueError, KeyError, TypeError) as error:
         print(f"Backup error: {error}", file=sys.stderr)
         return 1
