@@ -27,8 +27,8 @@ and a local embedding model to search by meaning.
 
 ## Quick start
 
-Start from the **source checkout** for cloud backup and MCP. If you have the
-release ZIP, go to [Extract saved HTML](#extract-saved-html).
+Use the **source checkout** for cloud backup, offline search, and MCP.
+The [standalone ZIP](#extract-saved-html) converts saved HTML files to JSON.
 
 You need macOS or Linux, Python 3.10+, Make, and the Codex CLI signed in with
 your ChatGPT account. Run the commands from the repository root.
@@ -341,16 +341,8 @@ python3 extract_chatgpt_html.py path/to/dialog.html -o path/to/dialog.json
 For a batch, put the HTML files in `import/` and run `make extract-all`.
 Open `import_json/` in ContextBuilder, the separate viewer and editor.
 
-| Command | Output |
-| --- | --- |
-| `make capture-browser` | Saves the active ChatGPT tab to `import/` on macOS. |
-| `make capture-browser-extract` | Captures the tab and writes JSON to `import_json/`. |
-| `make detect-lineage` | Compares message IDs and writes `import_json/lineage.json`. |
-
-The [browser capture guide](CAPTURE_README.md) covers Safari, Google Chrome,
-Brave, and Chromium. Allow Automation for the terminal app. In Safari, enable
-**Allow JavaScript from Apple Events**. For a long conversation, adjust the
-capture timing with `ACTIVATION_DELAY=2 SCROLL_PAUSE=2 MAX_SCROLLS=30 make capture-browser`.
+From a source checkout, run `make detect-lineage` to compare message IDs
+across the extracted files and write `import_json/lineage.json`.
 
 ### JSON contract
 
@@ -384,7 +376,7 @@ Each badge above links to the corresponding workflow.
 | [Archive tests](.github/workflows/archive-tests.yml) | Python 3.10 and 3.14 run the regression suite. Headless Chrome opens a restored HTML page, searches it, and checks the highlighted answer. |
 | [Swift MCP](.github/workflows/swift-mcp.yml) | macOS builds the server from locked dependencies. A client searches the restored archive and reads the matching message over stdio. |
 | [Qdrant restore](.github/workflows/qdrant-restore.yml) | A fresh Qdrant instance loads a native snapshot. The test compares point IDs, payloads, and revisions, then runs a vector query. |
-| [Release bundle](.github/workflows/bundle.yml) | Checks shell and JavaScript syntax, verifies the ZIP file list and checksum, and runs the packaged extractor outside the checkout. |
+| [Release bundle](.github/workflows/bundle.yml) | Checks release script syntax, verifies the ZIP file list and checksum, and runs the packaged extractor outside the checkout. |
 
 The integration tests use synthetic conversations and fixed test vectors.
 They run without ChatGPT credentials, a personal archive, or model weights.
