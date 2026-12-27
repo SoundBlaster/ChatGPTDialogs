@@ -24,8 +24,16 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 
+if __package__:
+    from .cloud_snapshots import Snapshots, check_volume
+else:
+    from cloud_snapshots import Snapshots, check_volume
+
+
 ORIGIN = "https://chatgpt.com"
-DEFAULT_ARCHIVE = Path(__file__).resolve().parents[1] / "import" / "cloud_backup"
+DATA_HOME = Path.home() / ".local" / "share" / "ChatGPTDialogs"
+DEFAULT_ARCHIVE = DATA_HOME / "backups"
+LEGACY_ARCHIVE = Path(__file__).resolve().parents[1] / "import" / "cloud_backup"
 DEFAULT_AUTH = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")) / "auth.json"
 
 
@@ -447,7 +455,7 @@ class Archive:
         })
         return normalized["message_count"], len(data["mapping"])
 
-    def verify(self):
+    def verify(self, *, allow_pending=False):
         versions = 0
         raw_ids = set()
         for path in sorted((self.root / "raw").glob("*/*.json.gz")):
@@ -457,16 +465,21 @@ class Archive:
                 raise BackupError(f"Corrupt snapshot: {path.relative_to(self.root)}")
             raw_ids.add(path.parent.name)
             versions += 1
-        conversations = 0
+        completed = set()
         for path in sorted((self.root / "state").glob("*.json")):
             state = read_json(path)
             if state["conversation_id"] != path.stem:
                 raise BackupError(f"Invalid conversation state: {path.name}")
+            if (state["raw"] != f"raw/{path.stem}/{state['sha256']}.json.gz"
+                    or Path(state["dialog"]).parent != Path("dialogs")
+                    or not state["dialog"].endswith(f"--{path.stem}.json")):
+                raise BackupError(f"Unexpected archive paths: {path.name}")
             raw = self.root / state["raw"]
             payload = gzip.decompress(raw.read_bytes())
-            if digest(payload) != state["sha256"]:
+            detail = json.loads(payload)
+            if digest(payload) != state["sha256"] or detail["conversation_id"] != path.stem:
                 raise BackupError(f"Checksum mismatch: {path.name}")
-            expected = normalize(json.loads(payload), raw)
+            expected = normalize(detail, raw)
             dialog = read_json(self.root / state["dialog"])
             # A backup can be moved to another drive. The original absolute
             # source path is provenance, while the raw snapshot remains local.
@@ -477,10 +490,20 @@ class Archive:
             if dialog != expected:
                 raise BackupError(f"Normalized JSON mismatch: {path.name}")
             raw_ids.discard(state["conversation_id"])
-            conversations += 1
-        print(f"Verified {conversations} conversations and {versions} raw versions in {self.root}")
+            completed.add(path.stem)
+        conversations = len(completed)
+        if (self.root / "catalog.json").is_file():
+            listed = {row["id"] for row in read_json(self.root / "catalog.json")["conversations"]}
+            if listed - completed:
+                notice = f"{len(listed - completed)} catalog entries missing. Re-run sync."
+                if not allow_pending:
+                    raise BackupError(notice)
+                print(f"Partial archive: {notice}", file=sys.stderr)
         if raw_ids:
             raise BackupError(f"{len(raw_ids)} conversation(s) have raw data but no completed state. Re-run sync.")
+        if not conversations:
+            raise BackupError("Empty archive. Check the drive or restore a recovery point.")
+        print(f"Verified {conversations} conversations and {versions} raw versions in {self.root}")
         return conversations, versions
 
 
@@ -606,9 +629,48 @@ def sync(client, archive, catalog, limit, force, workers):
     return succeeded == len(pending)
 
 
+def restore(directory, destination, point):
+    check_volume(destination)
+    if destination.is_symlink():
+        raise BackupError("Choose a new restore directory outside the recovery store.")
+    destination = destination.resolve()
+    directory = directory.resolve(strict=True)
+    if destination.exists() or destination.is_relative_to(directory):
+        raise BackupError("Choose a new restore directory outside the recovery store.")
+    if point:
+        points = [point.resolve(strict=True)]
+    else:
+        points = []
+        for folder in sorted(directory.iterdir()):
+            if folder.is_dir() and (folder / "objects").is_dir():
+                latest = Snapshots(directory, folder.name).latest()
+                if not latest:
+                    raise BackupError(f"No recovery point in {folder}. Check the store.")
+                points.append(latest)
+    if not points:
+        raise BackupError("No recovery points found.")
+    destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with tempfile.TemporaryDirectory(dir=destination.parent) as temporary:
+        staging = Path(temporary)
+        for selected in points:
+            account = selected.parent.name
+            store = Snapshots(directory, account)
+            archive = Archive(staging / account)
+            store.restore(selected, archive.root)
+            archive.verify(allow_pending=True)
+            if (archive.root / "rag/manifest.json").exists():
+                atomic_write(archive.root / "rag/dirty", b"Restored. Run make rag-index.\n")
+            update_search(archive, archive.projects())
+        if destination.exists():
+            raise BackupError("Restore destination already exists.")
+        staging.rename(destination)
+    print(f"Restored and verified in {destination}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive-dir", type=Path, default=DEFAULT_ARCHIVE)
+    parser.add_argument("--snapshot-dir", type=Path, default=DATA_HOME / "recovery")
     parser.add_argument("--auth-file", type=Path, default=DEFAULT_AUTH)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("catalog", help="Save the available conversation/project index")
@@ -623,10 +685,22 @@ def main():
     synchronize.add_argument("--workers", type=int, choices=range(1, 9), default=4)
     commands.add_parser("index", help="Update offline search from saved dialogs")
     commands.add_parser("verify", help="Check every local archive without using the network")
+    commands.add_parser("snapshot", help="Save an offline recovery point")
+    recovery = commands.add_parser("restore", help="Recover into a new directory")
+    recovery.add_argument("--to", type=Path, required=True)
+    recovery.add_argument("--point", type=Path)
     args = parser.parse_args()
     os.umask(0o077)
     try:
-        if args.command in ("verify", "index"):
+        if args.command == "restore":
+            restore(args.snapshot_dir, args.to, args.point)
+            return 0
+        check_volume(args.archive_dir)
+        if (args.archive_dir.resolve() == DEFAULT_ARCHIVE.resolve()
+                and (any(LEGACY_ARCHIVE.glob("*/state")) or any(LEGACY_ARCHIVE.glob("*/raw")))):
+            raise BackupError("Existing archive in import/cloud_backup. Set ARCHIVE_DIR explicitly "
+                              "to that location or move it to the new default first.")
+        if args.command in ("verify", "index", "snapshot"):
             roots = {path.parent for path in args.archive_dir.glob("*/state")}
             roots.update(path.parent for path in args.archive_dir.glob("*/raw"))
             archives = [Archive(root) for root in sorted(roots)]
@@ -634,7 +708,9 @@ def main():
                 raise BackupError("No local conversation archive found.")
             for archive in archives:
                 with archive.locked():
-                    if args.command == "verify":
+                    if args.command == "snapshot":
+                        Snapshots(args.snapshot_dir, archive.root.name).save(archive)
+                    elif args.command == "verify":
                         archive.verify()
                     else:
                         update_search(archive, archive.projects())
@@ -643,10 +719,15 @@ def main():
             parser.error("--limit must be positive")
         client = ChatGPT(args.auth_file, wait_for_rate_limit=args.command == "sync" and args.wait_for_rate_limit)
         archive = Archive(args.archive_dir / client.scope)
+        snapshots = Snapshots(args.snapshot_dir, client.scope)
         print(f"Archive: {archive.root}", flush=True)
+        if not archive.root.is_dir():
+            snapshots.preflight(archive.root)
         with archive.locked():
+            snapshots.preflight(archive.root)
             if args.command == "fetch":
                 messages, nodes = fetch_one(client, archive, str(args.conversation_id))
+                snapshots.save(archive, allow_pending=True)
                 refresh_indexes(archive, archive.projects())
                 print(f"Saved {messages} visible messages and {nodes} raw tree nodes")
                 return 0
@@ -660,12 +741,12 @@ def main():
                 write_json(catalog_path, catalog)
             if args.command == "catalog":
                 return 0
-            try:
-                success = sync(client, archive, catalog, args.limit, args.force, args.workers)
-            finally:
+            success = sync(client, archive, catalog, args.limit, args.force, args.workers)
+            if success or any((archive.root / "state").glob("*.json")):
+                snapshots.save(archive, allow_pending=not success or args.limit is not None)
                 refresh_indexes(archive, catalog.get("projects", {}))
             return 0 if success else 1
-    except (BackupError, OSError, ValueError, KeyError, TypeError) as error:
+    except (BackupError, OSError, ValueError, KeyError, TypeError, EOFError) as error:
         print(f"Backup error: {error}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

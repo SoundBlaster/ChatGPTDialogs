@@ -8,7 +8,7 @@ import urllib.error
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from scripts import cloud_backup as backup
+from scripts import cloud_backup as backup, cloud_snapshots
 from scripts.cloud_backup import Archive, BackupError, ChatGPT, normalize, raw_bytes
 
 
@@ -118,6 +118,7 @@ class TestCloudBackup(unittest.TestCase):
 
     def test_sync_replaces_only_changed_search_branch_and_recovers(self):
         with tempfile.TemporaryDirectory() as folder:
+            folder = str(Path(folder) / "live")
             archive = Archive(Path(folder) / "scope")
             client = Mock(scope="scope")
             first = conversation()
@@ -135,12 +136,14 @@ class TestCloudBackup(unittest.TestCase):
             }
             output = archive.root / backup.SEARCH_PATH
 
-            def run(*args):
-                with patch("sys.argv", ["cloud_backup", "--archive-dir", folder, *args]):
+            def run(*args_to_run):
+                args = ["cloud_backup", "--archive-dir", folder, "--snapshot-dir", folder + "-recovery"]
+                with patch("sys.argv", args + list(args_to_run)):
                     with patch.object(backup, "ChatGPT", return_value=client):
                         return backup.main()
 
             self.assertEqual(run("sync"), 0)
+            self.assertIsNotNone(cloud_snapshots.Snapshots(Path(folder + "-recovery"), "scope").latest())
             before = backup.cached_fragments(output.read_bytes())
             self.assertEqual(set(before), set(ids))
             old = archive.read_state(CONVERSATION_ID)
@@ -181,9 +184,10 @@ class TestCloudBackup(unittest.TestCase):
 
     def test_fetch_and_offline_index(self):
         with tempfile.TemporaryDirectory() as folder:
+            folder = str(Path(folder) / "live")
             client = Mock(scope="scope")
             client.conversation.return_value = conversation()
-            args = ["cloud_backup", "--archive-dir", folder]
+            args = ["cloud_backup", "--archive-dir", folder, "--snapshot-dir", folder + "-recovery"]
             with patch.object(backup, "ChatGPT", return_value=client):
                 with patch("sys.argv", args + ["fetch", CONVERSATION_ID]):
                     self.assertEqual(backup.main(), 0)
@@ -207,6 +211,84 @@ class TestCloudBackup(unittest.TestCase):
             data = conversation()
             archive.save(CONVERSATION_ID, data)
             self.assertEqual(archive.verify(), (1, 2))
+
+    def test_recovery_point_survives_failed_write_and_restores_old_version(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            archive = Archive(base / "live/account")
+            store = cloud_snapshots.Snapshots(base / "copies", archive.root.name)
+            original = conversation()
+            archive.save(CONVERSATION_ID, original)
+            store.save(archive)
+            first = store.latest()
+            store.save(archive)
+            self.assertEqual(len(list(store.root.glob("*.json.gz"))), 1)
+            changed = conversation()
+            changed["title"] = "Revised"
+            archive.save(CONVERSATION_ID, changed)
+            with patch.object(cloud_snapshots, "publish", side_effect=OSError("Disk full")):
+                with self.assertRaises(OSError):
+                    store.save(archive)
+            self.assertEqual(store.latest(), first)
+            store.save(archive)
+            latest = store.latest()
+            self.assertNotEqual(first, latest)
+            for point, title, count in [(first, original["title"], 1), (None, "Revised", 2)]:
+                destination = base / str(count)
+                backup.restore(base / "copies", destination, point)
+                recovered = Archive(destination / "account")
+                self.assertEqual(recovered.verify(), (1, count))
+                self.assertEqual(recovered.read_state(CONVERSATION_ID)["title"], title)
+                self.assertTrue((recovered.root / backup.SEARCH_PATH).exists())
+                with self.assertRaises(BackupError):
+                    backup.restore(base / "copies", destination, point)
+            self.assertEqual(archive.read_state(CONVERSATION_ID)["title"], "Revised")
+
+    def test_missing_volume_and_nested_recovery_directory(self):
+        with patch.object(Path, "is_mount", return_value=False):
+            with self.assertRaisesRegex(ValueError, "mount"):
+                cloud_snapshots.check_volume(Path("/Volumes/AbsentTestVolume/backups"))
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder).resolve() / "archive/account"
+            with self.assertRaisesRegex(ValueError, "separate"):
+                cloud_snapshots.Snapshots(source / "recovery", "account").preflight(source)
+
+    def test_corrupt_object_cannot_publish_restore(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            archive = Archive(base / "live/account")
+            archive.save(CONVERSATION_ID, conversation())
+            store = cloud_snapshots.Snapshots(base / "copies", archive.root.name)
+            store.save(archive)
+            first = store.latest()
+            next(store.objects.iterdir()).write_bytes(b"truncated")
+            with self.assertRaisesRegex(ValueError, "Damaged"):
+                backup.restore(base / "copies", base / "restore", None)
+            self.assertFalse((base / "restore").exists())
+            with self.assertRaisesRegex(ValueError, "Damaged"):
+                store.save(archive)
+            self.assertEqual(store.latest(), first)
+
+    def test_missing_archive_blocks_sync_and_empty_verify(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            archive = Archive(base / "live/account")
+            archive.save(CONVERSATION_ID, conversation())
+            store = cloud_snapshots.Snapshots(base / "copies", archive.root.name)
+            store.save(archive)
+            archive.root.rename(base / "disconnected")
+            with patch.object(backup, "ChatGPT", return_value=Mock(scope="account")) as client:
+                args = ["cloud_backup", "--archive-dir", str(base / "live"),
+                        "--snapshot-dir", str(base / "copies"), "sync"]
+                with patch("sys.argv", args):
+                    self.assertEqual(backup.main(), 1)
+                client.return_value.catalog.assert_not_called()
+            self.assertFalse(archive.root.exists())
+            with self.assertRaisesRegex(BackupError, "Empty archive"):
+                archive.verify()
+            backup.write_json(archive.root / "catalog.json", {"conversations": [{"id": CONVERSATION_ID}]})
+            with self.assertRaisesRegex(BackupError, "catalog entries"):
+                archive.verify()
 
     def test_catalog_pagination_uses_server_sentinel(self):
         client = object.__new__(ChatGPT)

@@ -134,8 +134,12 @@ ARCHIVE_DIR := $(ARCHIVE_VOLUME)/Backups/ChatGPTDialogs
 ```
 
 The Make targets check the configured volume directory before starting.
-Each command defaults to `import/cloud_backup/`. A separate subdirectory is
-used for each authenticated account. It contains:
+New archives default to `~/.local/share/ChatGPTDialogs/backups/`. If the
+old `import/cloud_backup/` contains account state, the CLI stops before using
+the new default. Set `ARCHIVE_DIR := import/cloud_backup` to keep using it,
+or copy the whole archive outside the checkout and run `make verify` there.
+Update any explicit MCP paths when switching archives. Each account has its
+own directory containing the following files.
 
 - `catalog.json` with ordinary, archived and owned-project conversation IDs,
   timestamps and titles;
@@ -147,6 +151,50 @@ used for each authenticated account. It contains:
 - `state/` with the last completed snapshot for each conversation;
 - `Поиск.html` with local full-text search and the visible messages of each
   saved conversation. This private file contains the searchable archive.
+
+### Recovery and accidental deletion
+
+Successful `sync`, `resume` and `fetch` save local recovery points under
+`~/.local/share/ChatGPTDialogs/recovery/<account>/`. A partial sync can also
+save completed dialogs. Run `make verify` to check raw hashes, normalized
+messages and catalog coverage. Run `make snapshot` to create or recheck a
+point offline. These commands require Python 3.10+ and a local filesystem
+supporting hard links for atomic publication. Keep the recovery store private.
+It contains the conversation text and prior versions.
+
+For drive failure protection, place the copy on a second physical disk.
+Both defaults use the home drive. For example, when the archive is on an
+external SSD, keep the default recovery store on the internal disk. To
+configure a different store for Make, add this to `import/cloud_backup.mk`:
+
+```make
+SNAPSHOT_DIR := /Volumes/RecoveryDisk/ChatGPTDialogs
+```
+
+For direct CLI runs, pass `--snapshot-dir /Volumes/RecoveryDisk/ChatGPTDialogs`
+before the command. The store deduplicates identical files by SHA-256 and
+publishes a dated manifest only after checking every copied file. Keep the
+whole store, including `objects/`. Old recovery points share objects. Retention
+is unbounded. A missing mounted macOS drive or missing files from the previous
+point stop sync before it starts downloading into a replacement archive.
+
+```bash
+make snapshot
+make restore RESTORE_DIR="$HOME/ChatGPTDialogs-restored"
+make verify ARCHIVE_DIR="$HOME/ChatGPTDialogs-restored"
+```
+
+Restore works offline with the source drive disconnected. It verifies the
+latest point for each account, rebuilds HTML search and publishes the result
+in a new directory. An existing destination fails. Select an older point
+with `POINT=/absolute/path/to/timestamp-hash.json.gz`. That restores just
+its account. Check the result before switching the live archive path.
+Recovery points include raw history, dialog JSON, state, catalog when present
+and an optional RAG manifest. The generated search page is reproducible.
+See [Qdrant snapshots and rebuilding](CloudSearchMCP/RAG.md#recovery) for
+recovering the optional vector index.
+
+### Offline search and synchronization
 
 Open `Поиск.html` in a current version of Safari or Chrome. Type word prefixes
 or wrap a phrase in double quotes. Terms must occur together in a single

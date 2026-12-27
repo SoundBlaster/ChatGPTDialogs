@@ -1,3 +1,5 @@
+import gzip
+import hashlib
 import tempfile
 import unittest
 from pathlib import Path
@@ -19,13 +21,40 @@ class LocalRetrievalTests(unittest.TestCase):
         self.assertEqual(fragments[-1][0] + len(fragments[-1][1]), len(text))
         self.assertEqual(rag.sparse("ЕЖ")["indices"], rag.sparse("ёж")["indices"])
 
-    def test_resume_change_project_delete_and_recover(self):
+    def test_qdrant_snapshot_checks_server_checksum_before_publication(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            archive = Archive(base / "live/account")
+            collection = rag.collection_name(archive)
+            home = base / "service"
+            source = home / "snapshots" / collection / "one.snapshot"
+            source.parent.mkdir(parents=True)
+            source.write_bytes(b"synthetic test snapshot")
+            entry = {"sha256": "original"}
+            revision = rag.source_revision(entry, "")
+            write_json(archive.state_path("chat"), entry)
+            manifest = {"collection": collection, "dialogs": {"chat": {"count": 1, "revision": revision}}}
+            write_json(archive.root / "rag/manifest.json", manifest)
+            result = {"name": source.name, "checksum": "0" * 64}
+            responses = [{"result": {"count": 1}}, {"result": result}]
+            output = base / "copies/account/qdrant"
+            with patch.object(rag.Snapshots, "save"), patch.object(rag, "request", side_effect=responses * 2):
+                with self.assertRaisesRegex(ValueError, "checksum"):
+                    rag.save_snapshot(archive, home, base / "copies")
+                self.assertEqual(list(output.iterdir()), [])
+                result["checksum"] = hashlib.sha256(source.read_bytes()).hexdigest()
+                rag.save_snapshot(archive, home, base / "copies")
+            recovered = output / source.name
+            self.assertEqual(gzip.decompress((recovered / "one.snapshot.gz").read_bytes()), source.read_bytes())
+            self.assertEqual(read_json(recovered / "manifest.json"), manifest)
+
+    def test_resume_change_project_and_refuse_missing_state(self):
         with tempfile.TemporaryDirectory() as folder:
             archive = Archive(Path(folder) / "account")
             cid = "22345678-1234-1234-1234-123456789abc"
             entry = {"conversation_id": cid, "gizmo_id": "p", "sha256": "original",
                      "dialog": "dialogs/one.json"}
-            dialog = {"conversation_id": cid, "gizmo_id": "p", "title": "Synthetic title",
+            dialog = {"conversation_id": cid, "gizmo_id": "p", "title": "Synthetic title", "message_count": 1,
                       "update_time": 42, "create_time": 40,
                       "messages": [{"message_id": "m", "role": "user", "content": "Some text"}]}
             write_json(archive.root / "catalog.json", {"projects": {"p": "Example"}})
@@ -81,7 +110,20 @@ class LocalRetrievalTests(unittest.TestCase):
                 rag.refresh(archive)
                 self.assertEqual({p["project"] for p in points.values()}, {"Renamed"})
                 self.assertTrue(all("content" not in p for p in points.values()))
-                archive.state_path(cid).unlink()
+                original = read_json(folder / "manifest.json")
+                (folder / "manifest.json").unlink()
+                with self.assertRaisesRegex(ValueError, "Missing RAG manifest"):
+                    rag.refresh(archive)
+                write_json(folder / "manifest.json", original)
+                names.clear()
+                points.clear()
                 rag.refresh(archive)
-                self.assertEqual(points, {})
-                self.assertEqual(read_json(folder / "manifest.json")["dialogs"], {})
+                self.assertEqual(len(points), 2)
+                self.assertEqual(original, read_json(folder / "manifest.json"))
+                archive.state_path(cid).unlink()
+                before = dict(points)
+                with self.assertRaisesRegex(ValueError, "Missing local"):
+                    rag.refresh(archive)
+                self.assertEqual(points, before)
+                self.assertIn(cid, read_json(folder / "manifest.json")["dialogs"])
+                self.assertTrue((folder / "dirty").exists())

@@ -43,6 +43,50 @@ to disable retrieval and automatic refresh while keeping stored points.
 `make rag-down` stops only the managed processes. To resume, run both startup
 commands again.
 
+## Recovery
+
+`make rag-index` stops if a previously indexed dialog loses its local state,
+a dialog file is missing, or a populated collection loses its manifest.
+An interrupted run keeps the index marked dirty. Check the mounted drive
+and run `make verify` before repairing the archive.
+
+The [archive recovery points](../README.md#recovery-and-accidental-deletion)
+contain the source data for rebuilding Qdrant. After an offline restore,
+exact search is available immediately. Use `make rag-up` and `make rag-index`
+with the restored account and a fresh Qdrant storage directory to re-embed.
+Use the original account directory name. It determines the collection ID.
+A previous recovery point can represent older versions of the same dialogs,
+so test recovery against an isolated instance.
+
+For a faster recovery, run `make rag-snapshot` while the local Qdrant service
+is running and the index is current. This manual command takes an archive
+recovery point, checks the exact point count, creates a native collection
+snapshot under `RAG_HOME/snapshots/` and copies it to
+`SNAPSHOT_DIR/<account>/qdrant/<name>.snapshot/` with the matching manifest.
+It checks the SHA-256 of the decompressed copy against Qdrant's checksum.
+Allow disk space for the native snapshot and the compressed copy on every run.
+
+To test a native snapshot, use a new directory and an unused pair of ports.
+Set `COPY` to the snapshot directory printed by the command. Keep the
+uncompressed file private. Run this with the same Qdrant version.
+
+```bash
+umask 077
+TEST_DIR="$(mktemp -d)"
+NAME="$(basename "$COPY")"
+gzip -dc "$COPY/$NAME.gz" > "$TEST_DIR/$NAME"
+(cd "$TEST_DIR" && shasum -a 256 -c "$COPY/$NAME.sha256") || exit 1
+COLLECTION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["collection"])' "$COPY/manifest.json")"
+QDRANT__STORAGE__STORAGE_PATH="$TEST_DIR/storage" \
+QDRANT__STORAGE__SNAPSHOTS_PATH="$TEST_DIR/snapshots" \
+QDRANT__SERVICE__HOST=127.0.0.1 QDRANT__SERVICE__HTTP_PORT=26333 \
+QDRANT__SERVICE__GRPC_PORT=26334 "$RAG_HOME/bin/qdrant" --disable-telemetry \
+  --snapshot "$TEST_DIR/$NAME:$COLLECTION"
+```
+
+Compare the recovered point count and revisions with the saved manifest
+before connecting clients. Stop the test instance with Ctrl+C.
+
 ## Search
 
 Examples of arguments to `search_dialogs`:
