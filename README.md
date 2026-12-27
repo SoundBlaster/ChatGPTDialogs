@@ -223,6 +223,31 @@ in memory and checks for changed files on each call. The HTML page and cloud
 credentials are independent of this server. Tool results contain private excerpts
 and are available to the calling client and its model.
 
+#### Codex skill for searching past conversations
+
+[chatgpt-history](.agents/skills/chatgpt-history/SKILL.md) starts the local
+services on demand for semantic and hybrid requests. Literal search and reading
+a known dialog work with the services stopped. Set up the global stdio server
+named `chatgpt-dialogs` with `~/.local/bin/CloudSearchMCP --dialogs /absolute/path/to/account/dialogs`
+and enable [local RAG](CloudSearchMCP/RAG.md) for that account first.
+
+Codex discovers the skill in this checkout. For other projects, link it once
+from a trusted, stable checkout if the skill name is available:
+
+```sh
+mkdir -p ~/.codex/skills
+ln -s "$PWD/.agents/skills/chatgpt-history" ~/.codex/skills/chatgpt-history
+```
+
+A symlink shares one skill across projects. Point it at a permanent checkout
+before retiring a temporary worktree. A standalone copy needs the absolute
+path to the trusted checkout in `CHATGPT_DIALOGS_REPO` for service startup.
+To check readiness from the repository root, run:
+
+```sh
+python3 -B .agents/skills/chatgpt-history/scripts/history.py ready
+```
+
 #### Optional local semantic and hybrid retrieval
 
 The default `exact` mode works offline. For local EmbeddingGemma 2 and
