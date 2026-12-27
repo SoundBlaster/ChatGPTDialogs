@@ -121,6 +121,19 @@ python3 scripts/cloud_backup.py --archive-dir /path/to/backup sync --limit 10
 python3 scripts/cloud_backup.py --archive-dir /path/to/backup verify
 ```
 
+From the repository root, run `make sync` to refresh history and search,
+`make resume` to finish a previous catalog, `make search` to open the saved
+page on macOS, `make index` for offline indexing, or `make verify` for offline
+integrity checks. Sync uses one worker and waits on rate limits. Override with
+`make sync WORKERS=2`. Set `ARCHIVE_DIR` on the command line or save settings
+in the ignored file `import/cloud_backup.mk` for a personal archive. For example:
+
+```make
+ARCHIVE_VOLUME := /Volumes/MyDrive
+ARCHIVE_DIR := $(ARCHIVE_VOLUME)/Backups/ChatGPTDialogs
+```
+
+The Make targets check the configured volume directory before starting.
 Each command defaults to `import/cloud_backup/`. A separate subdirectory is
 used for each authenticated account. It contains:
 

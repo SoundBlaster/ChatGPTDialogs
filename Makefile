@@ -5,6 +5,12 @@ OUTPUT_DIR := import_json
 CAPTURE_SCRIPT := scripts/capture_chatgpt_tab.sh
 RELEASE_BUILD_SCRIPT := scripts/build-release-bundle.sh
 RELEASE_VERIFY_SCRIPT := scripts/verify-release-bundle.sh
+-include import/cloud_backup.mk
+ARCHIVE_DIR ?= import/cloud_backup
+CLOUD_SCRIPT ?= scripts/cloud_backup.py
+WORKERS ?= 1
+CLOUD_BACKUP = $(PYTHON) -B "$(CLOUD_SCRIPT)" --archive-dir "$(ARCHIVE_DIR)"
+
 VERSION ?= v0.0.1
 RELEASE_ARTIFACT := dist/release/ChatGPTDialogs-$(patsubst v%,%,$(VERSION)).zip
 
@@ -13,8 +19,16 @@ JSON_FILES := $(patsubst $(IMPORT_DIR)/%.html,$(OUTPUT_DIR)/%.json,$(HTML_FILES)
 
 .PHONY: help dirs extract-all detect-lineage capture-browser capture-browser-extract test release-bundle verify-release-bundle clean
 
+.PHONY: sync resume index search verify check-archive
+
 help:
 	@echo "Targets:"
+	@echo "  make sync         Sync new and updated chats and refresh offline search"
+	@echo "  make resume       Continue using the saved catalog"
+	@echo "  make index        Update offline search from local snapshots"
+	@echo "  make search       Open offline search in the browser (macOS)"
+	@echo "  make verify       Check local backup integrity"
+	@echo "  Archive directory: $(ARCHIVE_DIR)"
 	@echo "  make extract-all  Extract all HTML files from $(IMPORT_DIR)/ into $(OUTPUT_DIR)/"
 	@echo "  make capture-browser Capture the front browser tab HTML into $(IMPORT_DIR)/"
 	@echo "  make capture-browser-extract Capture the front browser tab and extract JSON"
@@ -23,6 +37,23 @@ help:
 	@echo "  make release-bundle VERSION=v0.0.1 Build a minimal release bundle"
 	@echo "  make verify-release-bundle VERSION=v0.0.1 Verify a built release bundle"
 	@echo "  make clean        Remove extracted JSON files from $(OUTPUT_DIR)/"
+
+check-archive:
+	@test -n "$(ARCHIVE_DIR)" || { echo "ARCHIVE_DIR is empty" >&2; exit 1; }
+	@if [ -n "$(ARCHIVE_VOLUME)" ] && [ ! -d "$(ARCHIVE_VOLUME)" ]; then \
+		echo "Archive volume unavailable: $(ARCHIVE_VOLUME)" >&2; exit 1; \
+	fi
+
+sync resume: check-archive
+	@$(CLOUD_BACKUP) sync $(if $(filter resume,$@),--resume )--workers "$(WORKERS)" --wait-for-rate-limit
+
+index verify: check-archive
+	@$(CLOUD_BACKUP) $@
+
+search: check-archive
+	@set -- "$(ARCHIVE_DIR)"/*/Поиск.html; \
+	if [ ! -f "$$1" ]; then echo "No search page found. Run make sync or make index." >&2; exit 1; fi; \
+	open "$$@"
 
 dirs:
 	@mkdir -p $(IMPORT_DIR) $(OUTPUT_DIR)
