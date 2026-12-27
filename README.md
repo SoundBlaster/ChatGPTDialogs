@@ -341,8 +341,11 @@ python3 extract_chatgpt_html.py path/to/dialog.html -o path/to/dialog.json
 For a batch, put the HTML files in `import/` and run `make extract-all`.
 Open `import_json/` in ContextBuilder, the separate viewer and editor.
 
-From a source checkout, run `make detect-lineage` to compare message IDs
-across the extracted files and write `import_json/lineage.json`.
+From a source checkout, use `make ingest` to extract the files and then compare
+message IDs across conversations. Run `make detect-lineage` to repeat just the
+comparison. Both commands write `import_json/lineage.json` when they find message
+IDs. `make clean` removes the other JSON files in `import_json/` and keeps the
+manifest.
 
 ### JSON contract
 

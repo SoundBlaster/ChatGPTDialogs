@@ -23,7 +23,7 @@ RELEASE_ARTIFACT := dist/release/ChatGPTDialogs-$(patsubst v%,%,$(VERSION)).zip
 HTML_FILES := $(wildcard $(IMPORT_DIR)/*.html)
 JSON_FILES := $(patsubst $(IMPORT_DIR)/%.html,$(OUTPUT_DIR)/%.json,$(HTML_FILES))
 
-.PHONY: help dirs extract-all detect-lineage test release-bundle verify-release-bundle clean
+.PHONY: help dirs extract-all detect-lineage ingest test release-bundle verify-release-bundle clean
 
 .PHONY: sync resume index search verify snapshot restore check-archive mcp rag-up rag-down rag-index rag-snapshot rag-off
 
@@ -45,10 +45,11 @@ help:
 	@echo "  Archive directory: $(ARCHIVE_DIR)"
 	@echo "  make extract-all  Extract all HTML files from $(IMPORT_DIR)/ into $(OUTPUT_DIR)/"
 	@echo "  make detect-lineage Detect shared prefixes and write lineage.json"
+	@echo "  make ingest       Extract saved HTML, then detect shared message prefixes"
 	@echo "  make test         Run extractor regression tests"
 	@echo "  make release-bundle VERSION=v0.0.1 Build a minimal release bundle"
 	@echo "  make verify-release-bundle VERSION=v0.0.1 Verify a built release bundle"
-	@echo "  make clean        Remove extracted JSON files from $(OUTPUT_DIR)/"
+	@echo "  make clean        Remove extracted JSON files and keep lineage.json"
 
 check-archive:
 	@test -n "$(ARCHIVE_DIR)" || { echo "ARCHIVE_DIR is empty" >&2; exit 1; }
@@ -100,6 +101,9 @@ $(OUTPUT_DIR)/%.json: $(IMPORT_DIR)/%.html $(EXTRACTOR) | dirs
 detect-lineage: dirs
 	@$(PYTHON) scripts/detect_lineage.py $(OUTPUT_DIR)
 
+ingest: extract-all
+	@$(MAKE) detect-lineage
+
 test:
 	@$(PYTHON) -m unittest discover -s tests -p 'test_*.py'
 
@@ -110,4 +114,6 @@ verify-release-bundle:
 	@./$(RELEASE_VERIFY_SCRIPT) "$(RELEASE_ARTIFACT)"
 
 clean:
-	@rm -f $(OUTPUT_DIR)/*.json
+	@if [ -d "$(OUTPUT_DIR)" ]; then \
+		find "$(OUTPUT_DIR)" -maxdepth 1 -type f -name '*.json' ! -name 'lineage.json' -delete; \
+	fi

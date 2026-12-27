@@ -91,34 +91,44 @@ def find_matching_tag_end(html: str, start: int, tag_name: str) -> int:
         pos = match.end()
 
 
-def extract_message_html(block: str, role: str) -> tuple[str | None, str]:
+def extract_all_message_html(block: str, role: str) -> list[tuple[str | None, str]]:
+    """Return all (message_id, message_html) pairs for *role* inside *block*.
+
+    Turns that use extended thinking ("Thought for Ns") contain two sibling
+    ``data-message-author-role`` divs: a short intro and the full response.
+    We must capture both.
+    """
     message_re = re.compile(
         rf"<div\b(?=[^>]*data-message-author-role=\"{re.escape(role)}\")[^>]*>",
         re.IGNORECASE,
     )
-    message_match = message_re.search(block)
-    if not message_match:
-        return None, ""
-
-    message_start = message_match.start()
-    message_tag_end = message_match.end()
-    message_id = get_attr(message_match.group(0), "data-message-id")
-
-    depth = 1
-    pos = message_tag_end
     div_tag_re = re.compile(r"</?div\b[^>]*>", re.IGNORECASE)
-    while depth:
-        match = div_tag_re.search(block, pos)
-        if not match:
-            pos = len(block)
-            break
-        if match.group(0).startswith("</"):
-            depth -= 1
-        else:
-            depth += 1
-        pos = match.end()
+    results: list[tuple[str | None, str]] = []
 
-    return message_id, block[message_start:pos]
+    for message_match in message_re.finditer(block):
+        message_start = message_match.start()
+        # Skip if this div is nested inside an already-captured message
+        if any(s <= message_start < e for s, e, _, _ in results):
+            continue
+
+        message_id = get_attr(message_match.group(0), "data-message-id")
+
+        depth = 1
+        pos = message_match.end()
+        while depth:
+            match = div_tag_re.search(block, pos)
+            if not match:
+                pos = len(block)
+                break
+            if match.group(0).startswith("</"):
+                depth -= 1
+            else:
+                depth += 1
+            pos = match.end()
+
+        results.append((message_start, pos, message_id, block[message_start:pos]))
+
+    return [(mid, html) for _, _, mid, html in results]
 
 
 def collect_content_blocks(message_html: str, class_markers: tuple[str, ...]) -> list[str]:
@@ -181,8 +191,14 @@ def extract_html(input_path: Path) -> dict:
 
         end = find_matching_section_end(html, start)
         block = html[start:end]
-        message_id, message_html = extract_message_html(block, role)
-        fragments = extract_content_fragments(message_html)
+        all_messages = extract_all_message_html(block, role)
+        if not all_messages:
+            continue
+
+        message_id = all_messages[-1][0]
+        fragments: list[str] = []
+        for _, msg_html in all_messages:
+            fragments.extend(extract_content_fragments(msg_html))
         content = "\n\n".join(fragment for fragment in fragments if fragment)
         content = clean_text(content)
         if not content:
