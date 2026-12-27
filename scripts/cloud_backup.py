@@ -14,7 +14,7 @@ import os
 import re
 import sys
 import tempfile
-import time
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -73,6 +73,7 @@ class ChatGPT:
     def __init__(self, auth_file, wait_for_rate_limit=False):
         self.auth_file = auth_file
         self.wait_for_rate_limit = wait_for_rate_limit
+        self.cancelled = threading.Event()
         self.scope, _, _ = self.credentials()
 
     def credentials(self):
@@ -91,7 +92,7 @@ class ChatGPT:
             url += "?" + urllib.parse.urlencode(params)
         rate_retries = 0
         transient_retries = 0
-        while True:
+        while not self.cancelled.is_set():
             # Read again so Codex can refresh its credentials during a long
             # backup or a server-requested pause.
             scope, token, account_id = self.credentials()
@@ -119,7 +120,7 @@ class ChatGPT:
                         delay = max(delay, min(900, 60 * 2 ** min(rate_retries, 4)))
                     rate_retries += 1
                     print(f"Rate limit reached. Waiting {delay:.0f}s before retry.", file=sys.stderr, flush=True)
-                    time.sleep(delay)
+                    self.cancelled.wait(delay)
                     continue
                 if status == 401 and transient_retries < 2:
                     fresh_scope, fresh_token, _ = self.credentials()
@@ -131,8 +132,9 @@ class ChatGPT:
             except (OSError, ValueError):
                 if transient_retries == 2:
                     raise BackupError(f"{path}: request or JSON decoding failed") from None
-            time.sleep(2 ** transient_retries)
+            self.cancelled.wait(2 ** transient_retries)
             transient_retries += 1
+        raise BackupError("Download cancelled.")
 
     def conversation(self, conversation_id):
         return self.request("conversation/" + str(uuid.UUID(conversation_id)))
@@ -414,7 +416,16 @@ class Archive:
             return False
         if row.get("is_archived") != state["is_archived"] or row.get("gizmo_id") != state["gizmo_id"]:
             return False
-        if not ((self.root / state["raw"]).is_file() and (self.root / state["dialog"]).is_file()):
+        # A crash can replace the visible branch before committing its state.
+        # Match the raw revision, even after the archive moves to another disk.
+        if not (self.root / state["raw"]).is_file():
+            return False
+        try:
+            dialog = read_json(self.root / state["dialog"])
+        except (OSError, ValueError):
+            return False
+        source = dialog.get("source_file") if isinstance(dialog, dict) else None
+        if not isinstance(source, str) or not source.endswith(state["raw"]):
             return False
         if record_baseline and "catalog_time" not in state:
             state["catalog_time"] = remote
@@ -596,7 +607,8 @@ def sync(client, archive, catalog, limit, force, workers):
     print(f"Sync: {len(rows)} selected, {len(rows) - len(pending)} unchanged, {len(pending)} to fetch", flush=True)
     succeeded = 0
     failed = []
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    pool = ThreadPoolExecutor(max_workers=workers)
+    try:
         # Submit at most one batch. Authentication or rate-limit failures stop
         # further requests; successful in-flight downloads are still saved.
         for start in range(0, len(pending), workers):
@@ -624,6 +636,12 @@ def sync(client, archive, catalog, limit, force, workers):
                 print(f"Sync: {succeeded} saved, {len(failed)} failed, {len(pending) - start - len(batch)} remaining", flush=True)
             if stop:
                 break
+    finally:
+        # Wake workers before joining them, including when Ctrl-C interrupts
+        # the main thread while a worker is waiting for an HTTP 429 retry.
+        client.cancelled.set()
+        pool.shutdown(wait=True, cancel_futures=True)
+        client.cancelled.clear()
     print(f"Finished: {succeeded} saved, {len(rows) - len(pending)} unchanged, {len(failed)} failed, "
           f"{len(pending) - succeeded - len(failed)} unattempted", flush=True)
     return succeeded == len(pending)

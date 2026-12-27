@@ -3,6 +3,7 @@ import gzip
 import io
 import json
 import tempfile
+import threading
 import unittest
 import urllib.error
 from pathlib import Path
@@ -97,6 +98,33 @@ class TestCloudBackup(unittest.TestCase):
             (archive.root / latest["dialog"]).unlink()
             self.assertFalse(archive.current(row))
             archive.save(CONVERSATION_ID, data)
+            self.assertEqual(archive.verify(), (1, 2))
+
+    def test_resume_repairs_dialog_written_before_state_commit(self):
+        with tempfile.TemporaryDirectory() as folder:
+            archive = Archive(Path(folder))
+            data = conversation()
+            row = backup.catalog_entry(dict(data, id=CONVERSATION_ID))
+            archive.save(CONVERSATION_ID, data, row["update_time"])
+            previous = archive.read_state(CONVERSATION_ID)
+            data["current_node"] = "alternate"
+            write = backup.write_json
+
+            def interrupted(path, *args, **kwargs):
+                if path == archive.state_path(CONVERSATION_ID):
+                    raise OSError("interrupted state write")
+                write(path, *args, **kwargs)
+
+            with patch.object(backup, "write_json", side_effect=interrupted):
+                with self.assertRaises(OSError):
+                    archive.save(CONVERSATION_ID, data, row["update_time"])
+            self.assertEqual(archive.read_state(CONVERSATION_ID), previous)
+            self.assertFalse(archive.current(row, record_baseline=True))
+            client = Mock()
+            client.conversation.return_value = data
+            self.assertTrue(backup.sync(client, archive, {"conversations": [row]}, None, False, 1))
+            client.conversation.assert_called_once_with(CONVERSATION_ID)
+            self.assertTrue(archive.current(row))
             self.assertEqual(archive.verify(), (1, 2))
 
     def test_listing_can_advance_while_detail_timestamp_is_still_ahead(self):
@@ -311,10 +339,46 @@ class TestCloudBackup(unittest.TestCase):
         with self.assertRaises(BackupError):
             list(client.cursor_pages("projects"))
 
+    def test_interrupt_wakes_rate_limited_worker_before_join(self):
+        with patch.object(ChatGPT, "credentials", return_value=("test", "fake", "account")):
+            client = ChatGPT(None, wait_for_rate_limit=True)
+            waiting = threading.Event()
+            cancelled = threading.Event()
+            wait = client.cancelled.wait
+
+            def backoff(delay):
+                waiting.set()
+                if wait(timeout=3):
+                    cancelled.set()
+                return cancelled.is_set()
+
+            def interrupt():
+                self.assertTrue(waiting.wait(timeout=3))
+                raise KeyboardInterrupt
+
+            opener = Mock()
+            opener.open.side_effect = [urllib.error.HTTPError(
+                "https://chatgpt.com", 429, "limit", {"Retry-After": "900"}, io.BytesIO())]
+            data = conversation()
+            row = backup.catalog_entry(dict(data, id=CONVERSATION_ID))
+            with tempfile.TemporaryDirectory() as folder, \
+                    patch("urllib.request.build_opener", return_value=opener), \
+                    patch.object(client.cancelled, "wait", side_effect=backoff), \
+                    patch("concurrent.futures.Future.result", side_effect=interrupt):
+                archive = Archive(Path(folder))
+                with self.assertRaises(KeyboardInterrupt):
+                    with archive.locked():
+                        backup.sync(client, archive, {"conversations": [row]}, None, False, 1)
+                self.assertTrue(cancelled.is_set())
+                opener.open.assert_called_once()
+                with archive.locked():
+                    self.assertIsNone(archive.read_state(CONVERSATION_ID))
+
     def test_rate_limit_waits_for_retry_after_and_retries(self):
         client = object.__new__(ChatGPT)
         client.scope = "test"
         client.wait_for_rate_limit = False
+        client.cancelled = threading.Event()
         client.credentials = lambda: ("test", "synthetic-token", "synthetic-account")
         response = Mock()
         response.__enter__ = Mock(return_value=response)
@@ -325,9 +389,9 @@ class TestCloudBackup(unittest.TestCase):
         opener = Mock()
         opener.open.side_effect = [error, response]
         with patch("scripts.cloud_backup.urllib.request.build_opener", return_value=opener):
-            with patch("scripts.cloud_backup.time.sleep") as sleep:
+            with patch.object(client.cancelled, "wait", return_value=False) as wait:
                 self.assertEqual(client.request("conversations"), {"items": []})
-        sleep.assert_called_once_with(15)
+        wait.assert_called_once_with(15)
         self.assertEqual(opener.open.call_count, 2)
 
 
