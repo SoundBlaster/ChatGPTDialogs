@@ -223,6 +223,14 @@ in memory and checks for changed files on each call. The HTML page and cloud
 credentials are independent of this server. Tool results contain private excerpts
 and are available to the calling client and its model.
 
+#### Optional local semantic and hybrid retrieval
+
+The default `exact` mode works offline. For local EmbeddingGemma 2 and
+Qdrant, see [RAG setup and evaluation](CloudSearchMCP/RAG.md). Use
+`mode=semantic` for meaning or `mode=hybrid` to combine meaning, words and
+literal matches. All modes support `project` (part of the ChatGPT project
+name), `since` and `until` (inclusive UTC update dates in YYYY-MM-DD format).
+
 ## JSON Contract
 
 Extracted JSON files are expected to contain:

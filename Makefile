@@ -11,6 +11,9 @@ CLOUD_SCRIPT ?= scripts/cloud_backup.py
 WORKERS ?= 1
 MCP_PACKAGE ?= CloudSearchMCP
 MCP_DIALOGS ?=
+RAG_HOME ?= $(HOME)/.local/share/ChatGPTDialogs
+RAG_SCRIPT ?= scripts/cloud_rag.py
+RAG_SERVICES ?= scripts/rag_services.py
 MCP_FLAGS ?=
 CLOUD_BACKUP = $(PYTHON) -B "$(CLOUD_SCRIPT)" --archive-dir "$(ARCHIVE_DIR)"
 
@@ -22,7 +25,7 @@ JSON_FILES := $(patsubst $(IMPORT_DIR)/%.html,$(OUTPUT_DIR)/%.json,$(HTML_FILES)
 
 .PHONY: help dirs extract-all detect-lineage capture-browser capture-browser-extract test release-bundle verify-release-bundle clean
 
-.PHONY: sync resume index search verify check-archive mcp
+.PHONY: sync resume index search verify check-archive mcp rag-up rag-down rag-index rag-off
 
 help:
 	@echo "Targets:"
@@ -32,6 +35,10 @@ help:
 	@echo "  make search       Open offline search in the browser (macOS)"
 	@echo "  make verify       Check local backup integrity"
 	@echo "  make mcp          Serve local archive search over MCP stdio"
+	@echo "  make rag-up       Start local Qdrant and the embedding model"
+	@echo "  make rag-index    Enable local RAG and update changed dialogs"
+	@echo "  make rag-off      Disable RAG for this archive and keep its index"
+	@echo "  make rag-down     Stop the two managed local processes"
 	@echo "  Archive directory: $(ARCHIVE_DIR)"
 	@echo "  make extract-all  Extract all HTML files from $(IMPORT_DIR)/ into $(OUTPUT_DIR)/"
 	@echo "  make capture-browser Capture the front browser tab HTML into $(IMPORT_DIR)/"
@@ -53,6 +60,16 @@ sync resume: check-archive
 
 index verify: check-archive
 	@$(CLOUD_BACKUP) $@
+
+rag-up rag-down: check-archive
+	@$(PYTHON) -B "$(RAG_SERVICES)" $(patsubst rag-%,%,$@) "$(RAG_HOME)"
+
+rag-index rag-off: check-archive
+	@if [ -n "$(MCP_DIALOGS)" ]; then set -- "$(MCP_DIALOGS)"; else set -- "$(ARCHIVE_DIR)"/*/dialogs; fi; \
+	if [ "$$#" -ne 1 ] || [ ! -d "$$1" ]; then \
+		echo "Set MCP_DIALOGS to one account's dialogs directory." >&2; exit 1; \
+	fi; \
+	exec $(PYTHON) -B "$(RAG_SCRIPT)" "$$1/.." $(if $(filter rag-off,$@),--disable)
 
 mcp: check-archive
 	@if [ -n "$(MCP_DIALOGS)" ]; then set -- "$(MCP_DIALOGS)"; else set -- "$(ARCHIVE_DIR)"/*/dialogs; fi; \

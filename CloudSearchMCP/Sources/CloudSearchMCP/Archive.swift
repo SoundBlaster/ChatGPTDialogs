@@ -10,6 +10,9 @@ private struct Dialog: Decodable {
     let conversation_id: UUID
     let title: String
     let update_time: Double?
+    let create_time: Double?
+    let gizmo_id: String?
+    let source_file: String?
     let messages: [Message]
 }
 
@@ -22,6 +25,10 @@ struct Hit: Encodable {
     let offset: Int?
     let snippet: String
     let update_time: Double?
+    var project: String?
+    var project_id: String?
+    var updated_at: String?
+    var matched_by: [String] = []
 }
 
 struct Page: Encodable {
@@ -55,6 +62,7 @@ actor Archive {
         let size: Int
         let dialog: Dialog
         let searchable: [Data]
+        let rawHash: String
     }
 
     private let directory: URL
@@ -85,7 +93,10 @@ actor Archive {
                 let data = try Data(contentsOf: file)
                 let dialog = try JSONDecoder().decode(Dialog.self, from: data)
                 let searchable = dialog.messages.map { Data($0.content.lowercased().utf8) }
-                snapshot = Snapshot(modified: modified, size: size, dialog: dialog, searchable: searchable)
+                let rawHash = URL(fileURLWithPath: dialog.source_file ?? "").lastPathComponent
+                    .replacingOccurrences(of: ".json.gz", with: "")
+                snapshot = Snapshot(modified: modified, size: size, dialog: dialog,
+                                    searchable: searchable, rawHash: rawHash)
             }
             guard ids.insert(snapshot.dialog.conversation_id).inserted else { throw ArchiveError.invalid }
             updated[file] = snapshot
@@ -93,11 +104,10 @@ actor Archive {
         cache = updated
     }
 
-    func search(_ query: String, role: String?, limit: Int) throws -> [Hit] {
-        try refresh()
+    private func literal(_ query: String, role: String?, eligible: [UUID: Snapshot]) -> [Hit] {
         let needle = Data(query.lowercased().utf8)
         var results: [Hit] = []
-        for snapshot in cache.values {
+        for snapshot in eligible.values {
             let dialog = snapshot.dialog
             func hit(_ body: String, _ index: Int?) -> Hit? {
                 guard let match = body.range(of: query, options: .caseInsensitive) else { return nil }
@@ -122,11 +132,126 @@ actor Archive {
                 }
             }
         }
-        return Array(results.sorted {
+        return results.sorted {
             if ($0.role == "title") != ($1.role == "title") { return $0.role == "title" }
             if $0.update_time != $1.update_time { return ($0.update_time ?? 0) > ($1.update_time ?? 0) }
             return $0.conversation_id.uuidString < $1.conversation_id.uuidString
-        }.prefix(limit))
+        }
+    }
+
+    private struct Catalog: Decodable {
+        let projects: [String: String]
+    }
+
+    private func semanticHit(_ meta: Retrieval.Point.Metadata, dialog: Dialog) -> Hit? {
+        let index = meta.message_index
+        let id = dialog.conversation_id
+        if index == -1 {
+            return Hit(conversation_id: id, title: dialog.title, role: "title", message_index: nil,
+                       message_id: nil, offset: nil, snippet: dialog.title, update_time: dialog.update_time)
+        }
+        guard dialog.messages.indices.contains(index), meta.offset >= 0 else { return nil }
+        let message = dialog.messages[index]
+        guard message.message_id == meta.message_id, message.role == meta.role else { return nil }
+        // Python chunk offsets count Unicode scalars. read_dialog uses Swift characters.
+        let scalars = message.content.unicodeScalars
+        guard let start = scalars.index(scalars.startIndex, offsetBy: meta.offset, limitedBy: scalars.endIndex)
+        else { return nil }
+        let prefix = message.content[..<start].count
+        let begin = message.content.index(message.content.startIndex, offsetBy: prefix)
+        return Hit(conversation_id: id, title: dialog.title, role: message.role, message_index: index,
+                   message_id: message.message_id, offset: prefix, snippet: String(message.content[begin...].prefix(320)),
+                   update_time: dialog.update_time)
+    }
+
+    func search(_ query: String, mode: SearchMode, filter: SearchFilter, limit: Int) async throws -> [Hit] {
+        try refresh()
+        let root = directory.deletingLastPathComponent()
+        let catalogURL = root.appendingPathComponent("catalog.json")
+        let projects = try FileManager.default.fileExists(atPath: catalogURL.path)
+            ? JSONDecoder().decode(Catalog.self, from: Data(contentsOf: catalogURL)).projects : [:]
+        let eligible = Dictionary(uniqueKeysWithValues: cache.values.compactMap { snapshot -> (UUID, Snapshot)? in
+            let d = snapshot.dialog
+            let project = d.gizmo_id.flatMap { projects[$0] }
+            guard filter.includes(project: project, updated: d.update_time) else { return nil }
+            return (d.conversation_id, snapshot)
+        })
+        let exact = mode == .semantic ? [] : literal(query, role: filter.role, eligible: eligible)
+        var lists: [(String, [Hit])] = []
+        if mode != .semantic { lists.append(("exact", exact)) }
+        if mode != .exact {
+            let folder = root.appendingPathComponent("rag")
+            guard FileManager.default.fileExists(atPath: folder.appendingPathComponent("enabled").path),
+                  let data = try? Data(contentsOf: folder.appendingPathComponent("manifest.json")),
+                  let manifest = try? JSONDecoder().decode(Retrieval.Manifest.self, from: data)
+            else { throw RetrievalError.disabled }
+            guard !FileManager.default.fileExists(atPath: folder.appendingPathComponent("dirty").path),
+                  cache.count == manifest.dialogs.count else { throw RetrievalError.indexing }
+            for snapshot in cache.values {
+                let d = snapshot.dialog
+                let project = d.gizmo_id.flatMap { projects[$0] } ?? ""
+                let revision = Retrieval.revision(hash: snapshot.rawHash, project: project)
+                guard manifest.dialogs[d.conversation_id.uuidString.lowercased()]?.revision == revision else {
+                    throw RetrievalError.indexing
+                }
+            }
+            let names = Set(eligible.values.compactMap { $0.dialog.gizmo_id.flatMap { projects[$0] } })
+            let rankings = try await Retrieval.lookup(query, mode: mode, manifest: manifest,
+                                                      filter: filter, projects: Array(names))
+            for (name, points) in zip(["semantic", "lexical"], rankings) {
+                var seen = Set<UUID>()
+                var hits: [Hit] = []
+                for point in points where point.score > 0 {
+                    let meta = point.payload
+                    let id = meta.conversation_id
+                    guard let dialog = eligible[id]?.dialog, !seen.contains(id),
+                          manifest.dialogs[id.uuidString.lowercased()]?.revision == meta.revision,
+                          let hit = semanticHit(meta, dialog: dialog),
+                          filter.role == nil || hit.role == filter.role else { continue }
+                    seen.insert(id)
+                    hits.append(hit)
+                }
+                lists.append((name, hits))
+            }
+        }
+        return rank(lists, query: query, projects: projects, eligible: eligible, limit: limit)
+    }
+
+    /// Fuse ranks per conversation. Recency has the largest metadata weight.
+    private func rank(_ lists: [(String, [Hit])], query: String, projects: [String: String],
+                      eligible: [UUID: Snapshot], limit: Int) -> [Hit] {
+        var hits: [UUID: Hit] = [:]
+        var scores: [UUID: Double] = [:]
+        for (source, results) in lists {
+            for (rank, hit) in results.enumerated() {
+                let id = hit.conversation_id
+                if hits[id] == nil { hits[id] = hit }
+                hits[id]?.matched_by.append(source)
+                scores[id, default: 0] += 12 / Double(12 + rank)
+            }
+        }
+        let now = Date().timeIntervalSince1970
+        let terms = Retrieval.words(query)
+        let format = ISO8601DateFormatter()
+        for (id, var hit) in hits {
+            guard let dialog = eligible[id]?.dialog else { continue }
+            hit.project_id = dialog.gizmo_id
+            hit.project = dialog.gizmo_id.flatMap { projects[$0] }
+            let updated = dialog.update_time ?? dialog.create_time ?? 0
+            hit.updated_at = format.string(from: Date(timeIntervalSince1970: updated))
+            let fresh = exp2(-max(0, now - updated) / (120 * 86400))
+            func coverage(_ value: String) -> Double {
+                Double(terms.intersection(Retrieval.words(value)).count) / Double(max(1, terms.count))
+            }
+            let context = 0.30 * fresh + 0.18 * coverage(hit.title) + 0.10 * coverage(hit.project ?? "")
+            scores[id, default: 0] *= 1 + context
+            hits[id] = hit
+        }
+        return hits.values.sorted {
+            let left = scores[$0.conversation_id] ?? 0, right = scores[$1.conversation_id] ?? 0
+            if left != right { return left > right }
+            return $0.conversation_id.uuidString < $1.conversation_id.uuidString
+        }.prefix(limit).map { $0 }
     }
 
     func read(_ id: UUID, start: Int, offset: Int, limit: Int) throws -> Page {

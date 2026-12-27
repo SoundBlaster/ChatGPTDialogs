@@ -549,6 +549,20 @@ def update_search(archive, projects):
     return changed
 
 
+def refresh_indexes(archive, projects):
+    update_search(archive, projects)
+    if (archive.root / "rag" / "enabled").is_file():
+        if __package__:
+            from .cloud_rag import refresh
+        else:
+            from cloud_rag import refresh
+        try:
+            refresh(archive)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise BackupError("Offline search saved. Local RAG refresh failed. "
+                              "Run make rag-up and make rag-index.") from error
+
+
 def fetch_one(client, archive, conversation_id, catalog_time=None):
     return archive.save(conversation_id, client.conversation(conversation_id), catalog_time)
 
@@ -633,7 +647,7 @@ def main():
         with archive.locked():
             if args.command == "fetch":
                 messages, nodes = fetch_one(client, archive, str(args.conversation_id))
-                update_search(archive, archive.projects())
+                refresh_indexes(archive, archive.projects())
                 print(f"Saved {messages} visible messages and {nodes} raw tree nodes")
                 return 0
             catalog_path = archive.root / "catalog.json"
@@ -649,7 +663,7 @@ def main():
             try:
                 success = sync(client, archive, catalog, args.limit, args.force, args.workers)
             finally:
-                update_search(archive, catalog.get("projects", {}))
+                refresh_indexes(archive, catalog.get("projects", {}))
             return 0 if success else 1
     except (BackupError, OSError, ValueError, KeyError, TypeError) as error:
         print(f"Backup error: {error}", file=sys.stderr)
