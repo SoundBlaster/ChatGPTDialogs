@@ -1,5 +1,10 @@
 # ChatGPTDialogs
 
+[![Archive tests](https://github.com/SoundBlaster/ChatGPTDialogs/actions/workflows/archive-tests.yml/badge.svg)](https://github.com/SoundBlaster/ChatGPTDialogs/actions/workflows/archive-tests.yml)
+[![Swift MCP](https://github.com/SoundBlaster/ChatGPTDialogs/actions/workflows/swift-mcp.yml/badge.svg)](https://github.com/SoundBlaster/ChatGPTDialogs/actions/workflows/swift-mcp.yml)
+[![Qdrant restore](https://github.com/SoundBlaster/ChatGPTDialogs/actions/workflows/qdrant-restore.yml/badge.svg)](https://github.com/SoundBlaster/ChatGPTDialogs/actions/workflows/qdrant-restore.yml)
+[![Release bundle](https://github.com/SoundBlaster/ChatGPTDialogs/actions/workflows/bundle.yml/badge.svg)](https://github.com/SoundBlaster/ChatGPTDialogs/actions/workflows/bundle.yml)
+
 **Back up your ChatGPT history. Find the conversation behind a decision.**
 
 ChatGPTDialogs saves new and edited conversations, keeps earlier versions, and
@@ -370,6 +375,21 @@ of another conversation. It records the parent ID, the last shared message
 ID, and `link_type: "branch"`. Conversations without a matching parent are roots.
 
 ## Development
+
+GitHub Actions runs these checks on pull requests and pushes to `main`.
+Each badge above links to the corresponding workflow.
+
+| Check | What it verifies |
+| --- | --- |
+| [Archive tests](.github/workflows/archive-tests.yml) | Python 3.10 and 3.14 run the regression suite. Headless Chrome opens a restored HTML page, searches it, and checks the highlighted answer. |
+| [Swift MCP](.github/workflows/swift-mcp.yml) | macOS builds the server from locked dependencies. A client searches the restored archive and reads the matching message over stdio. |
+| [Qdrant restore](.github/workflows/qdrant-restore.yml) | A fresh Qdrant instance loads a native snapshot. The test compares point IDs, payloads, and revisions, then runs a vector query. |
+| [Release bundle](.github/workflows/bundle.yml) | Checks shell and JavaScript syntax, verifies the ZIP file list and checksum, and runs the packaged extractor outside the checkout. |
+
+The integration tests use synthetic conversations and fixed test vectors.
+They run without ChatGPT credentials, a personal archive, or model weights.
+For `v*` tags, [Release](.github/workflows/release.yml) waits for the archive,
+MCP, and Qdrant checks and verifies the tagged ZIP before publishing.
 
 Run `make test` to check the extractor against the public fixtures and exercise
 sync, recovery, and indexing with synthetic data. Keep private HTML and JSON

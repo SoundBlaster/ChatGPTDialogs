@@ -1,0 +1,34 @@
+name: Release bundle
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  bundle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14'
+      - name: Check shell scripts and the browser bridge
+        run: |
+          for script in scripts/*.sh; do bash -n "$script"; done
+          node --check scripts/browser_eval.js
+      - name: Build and verify the minimal ZIP and SHA-256
+        run: make release-bundle verify-release-bundle VERSION=v0.0.0-ci
+      - name: Run the packaged extractor outside the checkout
+        run: |
+          unzip -q dist/release/*.zip -d "$RUNNER_TEMP"
+          fixture="$PWD/tests/fixtures/regressions/tmp_section_tail.html"
+          cd "$RUNNER_TEMP/ChatGPTDialogs-0.0.0-ci"
+          python extract_chatgpt_html.py "$fixture" -o dialog.json
+          python -c 'import json; data = json.load(open("dialog.json")); assert data["message_count"] == len(data["messages"]) == 1'

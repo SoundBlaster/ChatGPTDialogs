@@ -1,0 +1,31 @@
+name: Qdrant restore
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  restore:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14'
+      - name: Verify the Qdrant distribution
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --fail --location --retry 3 --output qdrant.tar.gz \
+            https://github.com/qdrant/qdrant/releases/download/v1.21.0/qdrant-x86_64-unknown-linux-gnu.tar.gz
+          echo "77c84ab3fea38257456df2da6a3d5e0579d4d710310df3fbd2137ff671ec7438  qdrant.tar.gz" | sha256sum --check
+          tar -xzf qdrant.tar.gz
+      - name: Restore a native snapshot in a fresh instance and query it
+        run: PYTHONPATH=. python tests/smoke_qdrant.py "$RUNNER_TEMP/qdrant"

@@ -6,15 +6,28 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  archive:
+    uses: ./.github/workflows/archive-tests.yml
+  mcp:
+    uses: ./.github/workflows/swift-mcp.yml
+  recovery:
+    uses: ./.github/workflows/qdrant-restore.yml
+
   release:
-    runs-on: ubuntu-latest
+    needs: [archive, mcp, recovery]
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
       - name: Build minimal release bundle
         run: |
