@@ -1,4 +1,5 @@
 import json
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -53,6 +54,30 @@ class ExtractChatGPTHtmlTests(unittest.TestCase):
                 self.assertEqual(normalized_result(actual), normalized_result(expected))
                 self.assertTrue(Path(actual["source_file"]).is_absolute())
                 self.assertTrue(str(expected["source_file"]).endswith(f"/tests/fixtures/html/{html_path.name}"))
+
+    def test_split_turn_keeps_both_parts_and_the_final_message_id(self) -> None:
+        html = """
+        <section data-testid="conversation-turn-1" data-turn="assistant">
+          <div data-message-author-role="assistant" data-message-id="intro">
+            <div class="markdown">Let me check.</div>
+          </div>
+          <div data-message-author-role="assistant" data-message-id="answer">
+            <div data-message-author-role="assistant" data-message-id="nested">
+              <div class="markdown">The upload succeeded.</div>
+            </div>
+          </div>
+        </section>
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            page = Path(directory) / "split.html"
+            page.write_text(html, encoding="utf-8")
+            result = extract_html(page)
+
+        self.assertEqual(result["message_count"], 1)
+        message = result["messages"][0]
+        self.assertEqual(message["role"], "assistant")
+        self.assertEqual(message["message_id"], "answer")
+        self.assertEqual(message["content"], "Let me check.\n\nThe upload succeeded.")
 
     def test_tmp_html_preserves_tail_after_code_block(self) -> None:
         self.assertTrue(TMP_HTML.exists(), "tmp.html regression fixture is missing")
