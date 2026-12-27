@@ -1,0 +1,7 @@
+interface:
+  display_name: "История ChatGPT"
+  short_description: "Поиск решений в переписках с локальным RAG"
+  default_prompt: "Используй $chatgpt-history, чтобы найти в прежних диалогах последнее решение по теме и указать источник."
+
+policy:
+  allow_implicit_invocation: true
