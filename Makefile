@@ -9,6 +9,9 @@ RELEASE_VERIFY_SCRIPT := scripts/verify-release-bundle.sh
 ARCHIVE_DIR ?= import/cloud_backup
 CLOUD_SCRIPT ?= scripts/cloud_backup.py
 WORKERS ?= 1
+MCP_PACKAGE ?= CloudSearchMCP
+MCP_DIALOGS ?=
+MCP_FLAGS ?=
 CLOUD_BACKUP = $(PYTHON) -B "$(CLOUD_SCRIPT)" --archive-dir "$(ARCHIVE_DIR)"
 
 VERSION ?= v0.0.1
@@ -19,7 +22,7 @@ JSON_FILES := $(patsubst $(IMPORT_DIR)/%.html,$(OUTPUT_DIR)/%.json,$(HTML_FILES)
 
 .PHONY: help dirs extract-all detect-lineage capture-browser capture-browser-extract test release-bundle verify-release-bundle clean
 
-.PHONY: sync resume index search verify check-archive
+.PHONY: sync resume index search verify check-archive mcp
 
 help:
 	@echo "Targets:"
@@ -28,6 +31,7 @@ help:
 	@echo "  make index        Update offline search from local snapshots"
 	@echo "  make search       Open offline search in the browser (macOS)"
 	@echo "  make verify       Check local backup integrity"
+	@echo "  make mcp          Serve local archive search over MCP stdio"
 	@echo "  Archive directory: $(ARCHIVE_DIR)"
 	@echo "  make extract-all  Extract all HTML files from $(IMPORT_DIR)/ into $(OUTPUT_DIR)/"
 	@echo "  make capture-browser Capture the front browser tab HTML into $(IMPORT_DIR)/"
@@ -49,6 +53,13 @@ sync resume: check-archive
 
 index verify: check-archive
 	@$(CLOUD_BACKUP) $@
+
+mcp: check-archive
+	@if [ -n "$(MCP_DIALOGS)" ]; then set -- "$(MCP_DIALOGS)"; else set -- "$(ARCHIVE_DIR)"/*/dialogs; fi; \
+	if [ "$$#" -ne 1 ] || [ ! -d "$$1" ]; then \
+		echo "Set MCP_DIALOGS to one account's dialogs directory." >&2; exit 1; \
+	fi; \
+	exec swift run --quiet --package-path "$(MCP_PACKAGE)" $(MCP_FLAGS) CloudSearchMCP --dialogs "$$1"
 
 search: check-archive
 	@set -- "$(ARCHIVE_DIR)"/*/Поиск.html; \

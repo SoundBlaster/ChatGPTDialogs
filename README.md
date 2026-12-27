@@ -193,6 +193,36 @@ References:
 [Alfred Codex Search](https://github.com/SwCake1/alfred-codex-search)
 and [codex-backend-sdk](https://github.com/B4PT0R/codex-backend-sdk).
 
+### 7. Search the local archive from an MCP client
+
+`make mcp` launches a read-only stdio server using the official
+[Swift MCP SDK 1.0.0](https://github.com/modelcontextprotocol/swift-sdk/releases/tag/1.0.0).
+It requires macOS 15+ and Swift 6.2.3+ to build. The first build resolves dependencies.
+Set `ARCHIVE_DIR` as for `make sync`. With multiple accounts, choose one explicitly
+with `MCP_DIALOGS=/absolute/path/to/account/dialogs` in `import/cloud_backup.mk`.
+For a direct executable launch, run `CloudSearchMCP --dialogs /absolute/path/to/account/dialogs`.
+
+To enable the archive for a single Codex CLI session, run this in the repository root
+after configuring the archive. The MCP client manages the server process.
+
+```bash
+codex -c 'mcp_servers.chatgpt-dialogs={command="/usr/bin/make",args=["-s","mcp"],startup_timeout_sec=120}'
+```
+
+- `search_dialogs` looks for a literal substring, ignoring case, in a title or one
+  message. Use `{"query":"Swift","role":"user","limit":5}` for your own questions.
+  Omit `role` for all matches or choose `assistant` or `title`. Results contain
+  one excerpt per dialog. Title hits come first, then recent conversations.
+- `read_dialog` accepts a `conversation_id` from search. To start near the hit,
+  pass `message_index` as `start` and copy `offset` if present. Continue with
+  `next_start` and `next_offset` until they are omitted. Each page contains up to
+  12,000 characters of message text.
+
+The server reads the normalized visible branch from local JSON. It caches text
+in memory and checks for changed files on each call. The HTML page and cloud
+credentials are independent of this server. Tool results contain private excerpts
+and are available to the calling client and its model.
+
 ## JSON Contract
 
 Extracted JSON files are expected to contain:
