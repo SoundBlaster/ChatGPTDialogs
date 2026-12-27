@@ -7,11 +7,10 @@ This repository stores ChatGPTDialogs source material, extraction utilities, and
 - `README.md`: project overview.
 - `EXTRACTOR_README.md`: usage notes for the extraction scripts.
 - `extract_chatgpt_html.py`: Python script that converts saved ChatGPT HTML pages into normalized JSON.
-- `scripts/capture_chatgpt_tab.sh` and `scripts/browser_eval.js`: browser-capture workflow for the active ChatGPT tab.
 - `scripts/build-release-bundle.sh` and `scripts/verify-release-bundle.sh`: release bundle builder and policy checker.
 - `tests/fixtures/`: checked-in public HTML/JSON regression corpus for the extractor.
-- `import/` and `import_json/`: local runtime directories for captures and extracted JSON.
-- `ARCHITECTURE_DECISION.md`: current extractor/viewer/capture boundary decision.
+- `import/` and `import_json/`: local runtime directories for saved HTML and extracted JSON.
+- `ARCHITECTURE_DECISION.md`: current extractor and viewer responsibilities.
 - `.github/workflows/release.yml`: GitHub Actions release workflow for `v*` tags.
 - `page_example/` and `pre_ideal_example_markdown/`: example reference material.
 
@@ -19,8 +18,6 @@ This repository stores ChatGPTDialogs source material, extraction utilities, and
 
 There is no package manager or compiled build step. Use the scripts directly:
 
-- `make capture-browser`: captures the active ChatGPT browser tab into `import/`.
-- `make capture-browser-extract`: captures the active browser tab and writes extracted JSON into `import_json/`.
 - `make extract-all`: converts local HTML files from `import/` into JSON in `import_json/`.
 - `make test`: runs the extractor regression suite against checked-in fixtures.
 - `make release-bundle VERSION=v0.0.1`: builds a minimal release asset locally.
@@ -33,7 +30,6 @@ There is no package manager or compiled build step. Use the scripts directly:
 
 - Use ASCII unless a file already contains Russian or other non-ASCII text.
 - Python: 4-space indentation, small focused functions, standard library only when practical.
-- JavaScript: prefer clear browser-automation-friendly code with explicit variable names.
 - File naming for generated artifacts should follow the current title-derived slug format used in `import/` and `import_json/`.
 
 ## Testing Guidelines
@@ -41,7 +37,6 @@ There is no package manager or compiled build step. Use the scripts directly:
 Validate changes with the checked-in regression corpus:
 
 - Run `make test`.
-- If you change capture behavior, also run `make capture-browser-extract` against a known ChatGPT page.
 - Confirm the output JSON parses and contains `title`, `source_file`, `message_count`, and `messages`.
 
 ## Commit & Pull Request Guidelines
