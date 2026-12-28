@@ -126,6 +126,9 @@ services. Use `make rag-off` to pause automatic indexing and keep the stored
 vectors. The [RAG guide](CloudSearchMCP/RAG.md#search) explains ranking and
 how to compare the three modes on your own history.
 
+If Qdrant stops responding or uses several CPU cores while idle, see
+[Troubleshooting local search](CloudSearchMCP/RAG.md#troubleshooting).
+
 ## Storage locations
 
 New archives live outside the checkout. Each account has a separate directory.
