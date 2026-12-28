@@ -43,6 +43,71 @@ to disable retrieval and automatic refresh while keeping stored points.
 `make rag-down` stops only the managed processes. To resume, run both startup
 commands again.
 
+## Troubleshooting
+
+### Qdrant uses several CPU cores while idle
+
+During one incident on macOS, Activity Monitor showed roughly 800% CPU
+(about eight cores). Qdrant still listened on port 16333, but HTTP requests
+timed out. `lsof` showed a missing working directory and revoked log file
+descriptors. The external drive was already visible again. These symptoms
+suggest the process lost access to its original mount. The exact trigger
+was not confirmed. High CPU alone can also occur during indexing.
+
+**Check both services.** Run these commands from the repository root.
+Set the shell variable to the actual directory configured in
+`import/cloud_backup.mk`. Make variables do not automatically reach your shell.
+
+```bash
+RAG_HOME="$HOME/.local/share/ChatGPTDialogs"  # replace if using another drive
+curl -fsS --max-time 3 http://127.0.0.1:16333/readyz
+curl -fsS --max-time 3 http://127.0.0.1:18081/health
+if pid=$(cat "$RAG_HOME/qdrant.pid") && [[ "$pid" =~ ^[0-9]+$ ]]; then
+  ps -p "$pid" -o pid,pcpu,etime,comm
+  lsof -nP -a -p "$pid" -d cwd,1,2
+fi
+```
+
+If the PID file is missing or stale, check the listener with
+`lsof -nP -iTCP:16333 -sTCP:LISTEN`. A ready Qdrant with an unreachable
+port 18081 means the embedding service also needs attention. Keep logs and
+collection names private.
+
+**Recover without deleting the index.**
+
+1. Pause archive sync and indexing. Verify that the expected volume is mounted
+   and that `$RAG_HOME/storage` contains the original collection. For an
+   external drive, compare the volume UUID from `diskutil info /Volumes/YourDrive`
+   with the known drive. Stop if unsure.
+2. Run `make rag-down` to stop both managed services. The helper checks the
+   executable path and waits up to ten seconds after sending SIGTERM.
+   If it reports that Qdrant is still running, recheck the PID, executable
+   path and listener immediately. Only for a confirmed unresponsive instance,
+   force quit that PID in Activity Monitor as a last resort. This can
+   interrupt writes. Never kill all processes by name.
+3. Run `make rag-up`. Repeat both health checks above. If startup fails,
+   inspect `qdrant.log` and `embedding.log` under `RAG_HOME`. Avoid starting a
+   second instance against the same storage.
+4. List collections and inspect the existing one. Replace the example name
+   with the value returned by the first command.
+
+```bash
+curl -fsS --max-time 5 http://127.0.0.1:16333/collections
+collection='replace_with_collection_name'
+curl -fsS --max-time 5 "http://127.0.0.1:16333/collections/$collection"
+```
+
+Check `status`, `optimizer_status` and `points_count` against the previous
+index. In the incident, the restarted process settled at 0% CPU while idle,
+all shards were ready and the point count matched the last indexing run.
+If data is missing or indexing was interrupted, follow [Recovery](#recovery)
+before resuming sync. Test a semantic search to verify the full path.
+
+**Before ejecting a drive**, finish active writes and run `make rag-down`.
+After remounting, verify the volume and run `make rag-up`. The helper checks
+readiness at startup only. It does not monitor mount changes or automatically
+restart an unhealthy service.
+
 ## Recovery
 
 `make rag-index` stops if a previously indexed dialog loses its local state,
