@@ -234,7 +234,9 @@ retries are bounded so the UI can report a failure.
 
 Read only stdout lines prefixed with `sync-v1 ` as JSON. Other diagnostics
 may contain private paths. The `phase` field reports checking, catalog,
-download (saved, failed and total changed dialogs), snapshot, index and
+optional compare (checked and total catalog entries), download (saved, failed
+and total new or changed dialogs), snapshot, index (optional updated, reused
+and total local dialogs, with final counts after publication) and
 optional rag (fragments). A waiting event gives the retry delay in seconds.
 Only `done` and a zero process exit status together signal success. A partial
 download or an index error may leave new local files. Retry after resolving

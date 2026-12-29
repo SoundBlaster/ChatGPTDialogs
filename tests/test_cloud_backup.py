@@ -54,6 +54,16 @@ def conversation():
 
 
 class TestCloudBackup(unittest.TestCase):
+    def test_compare_counts_do_not_include_unchanged_dialogs_in_download(self):
+        client, archive, progress = Mock(), Mock(), Mock()
+        archive.current.return_value = True
+        catalog = {"conversations": [{} for _ in range(101)]}
+        self.assertTrue(backup.sync(client, archive, catalog, None, False, 1, progress))
+        checks = [c.kwargs["checked"] for c in progress.call_args_list if c.args == ("compare",)]
+        self.assertEqual(checks, [0, 50, 100, 101])
+        progress.assert_called_with("download", saved=0, total=0, failed=0)
+        client.conversation.assert_not_called()
+
     def test_ui_sync_checks_account_before_writes_and_reports_progress(self):
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
@@ -76,7 +86,10 @@ class TestCloudBackup(unittest.TestCase):
                 backup.os.environ["CHATGPTDIALOGS_EXPECTED_FOLDER"] = str(dialogs)
                 self.assertEqual(backup.main(), 0)
                 self.assertEqual([call.args[0] for call in progress.call_args_list],
-                                 ["checking", "catalog", "download", "download", "snapshot", "index", "done"])
+                                 ["checking", "catalog", "download", "download", "snapshot", "index", "index", "done"])
+                self.assertEqual(progress.call_args_list[-2].kwargs, dict(updated=1, reused=0, total=1))
+                backup.update_search(Archive(dialogs.parent), {}, progress)
+                progress.assert_called_with("index", updated=0, reused=1, total=1)
                 self.assertEqual(progress.call_args_list[3].kwargs, dict(saved=1, total=1, failed=0))
                 with patch.object(backup, "refresh_indexes", side_effect=BackupError("offline")):
                     self.assertEqual(backup.main(), 1)

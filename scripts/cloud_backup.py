@@ -561,13 +561,16 @@ def cached_fragments(page):
         return {}
 
 
-def update_search(archive, projects):
+def update_search(archive, projects, progress=no_progress):
     output = archive.root / SEARCH_PATH
     previous = output.read_bytes() if output.is_file() else b""
     cached = cached_fragments(previous)
     fragments = []
     changed = 0
-    for path in sorted((archive.root / "state").glob("*.json")):
+    paths = sorted((archive.root / "state").glob("*.json"))
+    for path in paths:
+        if len(paths) > 50 and len(fragments) % 50 == 0:
+            progress("index", updated=changed, reused=len(fragments) - changed, total=len(paths))
         state = read_json(path)
         cid = state["conversation_id"]
         if cid != path.stem:
@@ -595,11 +598,12 @@ def update_search(archive, projects):
     if page != previous:
         atomic_write(output, page)
     print(f"Search: {changed} indexed, {len(fragments) - changed} reused in {output}", flush=True)
+    progress("index", updated=changed, reused=len(fragments) - changed, total=len(paths))
     return changed
 
 
 def refresh_indexes(archive, projects, progress=no_progress):
-    update_search(archive, projects)
+    update_search(archive, projects, progress)
     if (archive.root / "rag" / "enabled").is_file():
         if __package__:
             from .cloud_rag import refresh
@@ -623,7 +627,14 @@ def sync(client, archive, catalog, limit, force, workers, progress=no_progress):
 def sync_phase(client, archive, catalog, limit, force, workers, progress):
     outcome = "done"
     rows = catalog["conversations"][:limit] if limit is not None else catalog["conversations"]
-    pending = [row for row in rows if force or not archive.current(row, record_baseline=True)]
+    pending = []
+    for checked, row in enumerate(rows):
+        if len(rows) > 50 and checked % 50 == 0:
+            progress("compare", checked=checked, total=len(rows))
+        if force or not archive.current(row, record_baseline=True):
+            pending.append(row)
+    if len(rows) > 50:
+        progress("compare", checked=len(rows), total=len(rows))
     print(f"Sync: {len(rows)} selected, {len(rows) - len(pending)} unchanged, {len(pending)} to fetch", flush=True)
     progress("download", saved=0, total=len(pending), failed=0)
     succeeded = 0
