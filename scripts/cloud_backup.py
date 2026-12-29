@@ -617,6 +617,11 @@ def fetch_one(client, archive, conversation_id, catalog_time=None):
 
 
 def sync(client, archive, catalog, limit, force, workers, progress=no_progress):
+    return sync_phase(client, archive, catalog, limit, force, workers, progress) == "done"
+
+
+def sync_phase(client, archive, catalog, limit, force, workers, progress):
+    outcome = "done"
     rows = catalog["conversations"][:limit] if limit is not None else catalog["conversations"]
     pending = [row for row in rows if force or not archive.current(row, record_baseline=True)]
     print(f"Sync: {len(rows)} selected, {len(rows) - len(pending)} unchanged, {len(pending)} to fetch", flush=True)
@@ -638,12 +643,17 @@ def sync(client, archive, catalog, limit, force, workers, progress=no_progress):
                     succeeded += 1
                 except (BackupError, OSError, ValueError, KeyError, TypeError) as error:
                     failed.append(conversation_id)
+                    if outcome == "done":
+                        outcome = "partial"
                     print(f"Failed {conversation_id}: {error}", file=sys.stderr, flush=True)
-                    if isinstance(error, AuthenticationError):
+                    if isinstance(error, AuthenticationError) or (isinstance(error, RequestError) and error.status == 401):
                         stop = True
-                    if isinstance(error, RequestError) and error.status in (401, 403, 429):
+                        outcome = "login"
+                    elif isinstance(error, RequestError) and error.status in (403, 429):
                         stop = True
                         if error.status == 429:
+                            if outcome != "login":
+                                outcome = "limited"
                             retry = error.retry_after
                             delay = f" Retry after {retry} seconds." if retry and retry.isdigit() else ""
                             print("Rate limit reached; retry later to resume." + delay,
@@ -661,7 +671,7 @@ def sync(client, archive, catalog, limit, force, workers, progress=no_progress):
         client.cancelled.clear()
     print(f"Finished: {succeeded} saved, {len(rows) - len(pending)} unchanged, {len(failed)} failed, "
           f"{len(pending) - succeeded - len(failed)} unattempted", flush=True)
-    return succeeded == len(pending)
+    return outcome
 
 
 def restore(directory, destination, point):
@@ -790,7 +800,8 @@ def main():
                 write_json(catalog_path, catalog)
             if args.command == "catalog":
                 return 0
-            success = sync(client, archive, catalog, args.limit, args.force, args.workers, progress)
+            outcome = sync_phase(client, archive, catalog, args.limit, args.force, args.workers, progress)
+            success = outcome == "done"
             if success or any((archive.root / "state").glob("*.json")):
                 progress("snapshot")
                 snapshots.save(archive, allow_pending=not success or args.limit is not None)
@@ -801,7 +812,7 @@ def main():
                     progress("indexError")
                     print(f"Backup error: {error}", file=sys.stderr)
                     return 1
-            progress("done" if success else "partial")
+            progress(outcome)
             return 0 if success else 1
     except (BackupError, OSError, ValueError, KeyError, TypeError, EOFError) as error:
         if isinstance(error, AuthenticationError) or (isinstance(error, RequestError) and error.status == 401):
