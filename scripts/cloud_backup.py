@@ -41,6 +41,10 @@ class BackupError(Exception):
     pass
 
 
+class ArchiveBusy(BackupError):
+    pass
+
+
 class AuthenticationError(BackupError):
     pass
 
@@ -69,8 +73,17 @@ def account_scope(tokens):
     return hashlib.sha256(identity.encode()).hexdigest()[:24]
 
 
+def no_progress(phase, **counts):
+    pass
+
+
+def ui_progress(phase, **counts):
+    print("sync-v1 " + json.dumps(dict(phase=phase, **counts)), flush=True)
+
+
 class ChatGPT:
     def __init__(self, auth_file, wait_for_rate_limit=False):
+        self.progress = no_progress
         self.auth_file = auth_file
         self.wait_for_rate_limit = wait_for_rate_limit
         self.cancelled = threading.Event()
@@ -120,6 +133,7 @@ class ChatGPT:
                         delay = max(delay, min(900, 60 * 2 ** min(rate_retries, 4)))
                     rate_retries += 1
                     print(f"Rate limit reached. Waiting {delay:.0f}s before retry.", file=sys.stderr, flush=True)
+                    self.progress("waiting", seconds=round(delay))
                     self.cancelled.wait(delay)
                     continue
                 if status == 401 and transient_retries < 2:
@@ -179,6 +193,7 @@ class ChatGPT:
         for archived in (False, True):
             for row in self.offset_pages(archived):
                 conversations[canonical_id(row)] = row
+            self.progress("catalog", total=len(conversations))
             print(f"Catalog: {len(conversations)} conversations after archived={archived}", flush=True)
         for item in self.cursor_pages("gizmos/snorlax/sidebar", conversations_per_gizmo=0,
                                       limit=20, owned_only="true"):
@@ -386,7 +401,7 @@ class Archive:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                raise BackupError("Another backup process is using this archive.") from None
+                raise ArchiveBusy("Another backup process is using this archive.") from None
             yield
 
     def projects(self):
@@ -583,7 +598,7 @@ def update_search(archive, projects):
     return changed
 
 
-def refresh_indexes(archive, projects):
+def refresh_indexes(archive, projects, progress=no_progress):
     update_search(archive, projects)
     if (archive.root / "rag" / "enabled").is_file():
         if __package__:
@@ -591,7 +606,7 @@ def refresh_indexes(archive, projects):
         else:
             from cloud_rag import refresh
         try:
-            refresh(archive)
+            refresh(archive, progress=progress)
         except (OSError, ValueError, KeyError, TypeError) as error:
             raise BackupError("Offline search saved. Local RAG refresh failed. "
                               "Run make rag-up and make rag-index.") from error
@@ -601,10 +616,16 @@ def fetch_one(client, archive, conversation_id, catalog_time=None):
     return archive.save(conversation_id, client.conversation(conversation_id), catalog_time)
 
 
-def sync(client, archive, catalog, limit, force, workers):
+def sync(client, archive, catalog, limit, force, workers, progress=no_progress):
+    return sync_phase(client, archive, catalog, limit, force, workers, progress) == "done"
+
+
+def sync_phase(client, archive, catalog, limit, force, workers, progress):
+    outcome = "done"
     rows = catalog["conversations"][:limit] if limit is not None else catalog["conversations"]
     pending = [row for row in rows if force or not archive.current(row, record_baseline=True)]
     print(f"Sync: {len(rows)} selected, {len(rows) - len(pending)} unchanged, {len(pending)} to fetch", flush=True)
+    progress("download", saved=0, total=len(pending), failed=0)
     succeeded = 0
     failed = []
     pool = ThreadPoolExecutor(max_workers=workers)
@@ -622,16 +643,22 @@ def sync(client, archive, catalog, limit, force, workers):
                     succeeded += 1
                 except (BackupError, OSError, ValueError, KeyError, TypeError) as error:
                     failed.append(conversation_id)
+                    if outcome == "done":
+                        outcome = "partial"
                     print(f"Failed {conversation_id}: {error}", file=sys.stderr, flush=True)
-                    if isinstance(error, AuthenticationError):
+                    if isinstance(error, AuthenticationError) or (isinstance(error, RequestError) and error.status == 401):
                         stop = True
-                    if isinstance(error, RequestError) and error.status in (401, 403, 429):
+                        outcome = "login"
+                    elif isinstance(error, RequestError) and error.status in (403, 429):
                         stop = True
                         if error.status == 429:
+                            if outcome != "login":
+                                outcome = "limited"
                             retry = error.retry_after
                             delay = f" Retry after {retry} seconds." if retry and retry.isdigit() else ""
                             print("Rate limit reached; retry later to resume." + delay,
                                   file=sys.stderr, flush=True)
+            progress("download", saved=succeeded, total=len(pending), failed=len(failed))
             if succeeded % 25 < workers or stop or start + workers >= len(pending):
                 print(f"Sync: {succeeded} saved, {len(failed)} failed, {len(pending) - start - len(batch)} remaining", flush=True)
             if stop:
@@ -644,7 +671,7 @@ def sync(client, archive, catalog, limit, force, workers):
         client.cancelled.clear()
     print(f"Finished: {succeeded} saved, {len(rows) - len(pending)} unchanged, {len(failed)} failed, "
           f"{len(pending) - succeeded - len(failed)} unattempted", flush=True)
-    return succeeded == len(pending)
+    return outcome
 
 
 def restore(directory, destination, point):
@@ -695,6 +722,8 @@ def main():
     fetch = commands.add_parser("fetch", help="Download a single conversation")
     fetch.add_argument("conversation_id", type=uuid.UUID)
     synchronize = commands.add_parser("sync", help="Save new and changed conversations")
+    synchronize.add_argument("--ui", action="store_true",
+                             help="Require CHATGPTDIALOGS_EXPECTED_FOLDER and report sync-v1 progress")
     synchronize.add_argument("--limit", type=int, help="Select only the newest N conversations")
     synchronize.add_argument("--force", action="store_true", help="Re-fetch even unchanged conversations")
     synchronize.add_argument("--resume", action="store_true", help="Use the existing catalog without re-listing")
@@ -708,6 +737,8 @@ def main():
     recovery.add_argument("--to", type=Path, required=True)
     recovery.add_argument("--point", type=Path)
     args = parser.parse_args()
+    ui = args.command == "sync" and args.ui
+    progress = ui_progress if ui else no_progress
     os.umask(0o077)
     try:
         if args.command == "restore":
@@ -737,6 +768,15 @@ def main():
             parser.error("--limit must be positive")
         client = ChatGPT(args.auth_file, wait_for_rate_limit=args.command == "sync" and args.wait_for_rate_limit)
         archive = Archive(args.archive_dir / client.scope)
+        if ui:
+            expected = os.environ.get("CHATGPTDIALOGS_EXPECTED_FOLDER")
+            folder = archive.root / "dialogs"
+            if (not expected or not folder.is_dir() or folder.is_symlink()
+                    or Path(expected).resolve() != folder):
+                progress("mismatch")
+                return 1
+            client.progress = progress
+            progress("checking")
         snapshots = Snapshots(args.snapshot_dir, client.scope)
         print(f"Archive: {archive.root}", flush=True)
         if not archive.root.is_dir():
@@ -755,16 +795,34 @@ def main():
                     raise BackupError("No previous catalog. Run sync without --resume.")
                 catalog = read_json(catalog_path)
             else:
+                progress("catalog")
                 catalog = client.catalog()
                 write_json(catalog_path, catalog)
             if args.command == "catalog":
                 return 0
-            success = sync(client, archive, catalog, args.limit, args.force, args.workers)
+            outcome = sync_phase(client, archive, catalog, args.limit, args.force, args.workers, progress)
+            success = outcome == "done"
             if success or any((archive.root / "state").glob("*.json")):
+                progress("snapshot")
                 snapshots.save(archive, allow_pending=not success or args.limit is not None)
-                refresh_indexes(archive, catalog.get("projects", {}))
+                progress("index")
+                try:
+                    refresh_indexes(archive, catalog.get("projects", {}), progress)
+                except (BackupError, OSError, ValueError, KeyError, TypeError, EOFError) as error:
+                    progress("indexError")
+                    print(f"Backup error: {error}", file=sys.stderr)
+                    return 1
+            progress(outcome)
             return 0 if success else 1
     except (BackupError, OSError, ValueError, KeyError, TypeError, EOFError) as error:
+        if isinstance(error, AuthenticationError) or (isinstance(error, RequestError) and error.status == 401):
+            progress("login")
+        elif isinstance(error, ArchiveBusy):
+            progress("busy")
+        elif isinstance(error, RequestError) and error.status == 429:
+            progress("limited")
+        else:
+            progress("error")
         print(f"Backup error: {error}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

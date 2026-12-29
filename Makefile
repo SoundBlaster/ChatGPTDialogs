@@ -57,6 +57,12 @@ check-archive:
 		echo "Archive volume unavailable: $(ARCHIVE_VOLUME)" >&2; exit 1; \
 	fi
 
+# Use the adapter shipped with this checkout, even when CLOUD_SCRIPT points
+# to an older worktree. The expected directory travels only in the environment.
+.PHONY: sync-ui
+sync-ui: check-archive
+	@$(PYTHON) -B scripts/cloud_backup.py --archive-dir "$(ARCHIVE_DIR)" --snapshot-dir "$(SNAPSHOT_DIR)" sync --ui --workers "$(WORKERS)"
+
 sync resume: check-archive
 	@$(CLOUD_BACKUP) sync $(if $(filter resume,$@),--resume )--workers "$(WORKERS)" --wait-for-rate-limit
 

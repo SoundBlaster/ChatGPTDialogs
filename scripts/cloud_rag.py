@@ -141,7 +141,7 @@ def save_snapshot(archive, home, directory):
     print(f"Verified {count} Qdrant points. Snapshot saved in {target / name}")
 
 
-def index(archive):
+def index(archive, progress=None):
     base = archive.root / "rag"
     base.mkdir(mode=0o700, exist_ok=True)
     manifest = base / "manifest.json"
@@ -177,6 +177,8 @@ def index(archive):
                                 "sparse_vectors": {"lexical": {"modifier": "idf"}},
                                 "optimizers_config": {"indexing_threshold": 0}}, "PUT")
         write_json(manifest, {"collection": collection, "model": MODEL, "dialogs": saved})
+    if progress:
+        progress("rag", fragments=0)
     print(f"RAG: {len(paths)} dialogs, {len(pending)} pending", flush=True)
     if pending:
         models = request(18081, "v1/models")["data"]
@@ -202,6 +204,8 @@ def index(archive):
                            "vector": {"dense": vector, "lexical": sparse(body)}})
         request(16333, prefix + "/points?wait=true", {"points": points}, "PUT")
         downloaded += len(points)
+        if progress:
+            progress("rag", fragments=downloaded)
         batch.clear()
         for cid, record in complete.items():
             if cid in saved:
@@ -233,12 +237,12 @@ def index(archive):
     print("Indexed fragments:", total)
 
 
-def refresh(archive):
+def refresh(archive, progress=None):
     folder = archive.root / "rag"
     folder.mkdir(mode=0o700, exist_ok=True)
     dirty = folder / "dirty"
     atomic_write(dirty, b"Indexing\n")
-    index(archive)
+    index(archive, progress=progress)
     atomic_write(folder / "enabled", b"EmbeddingGemma 2\n")
     dirty.unlink(missing_ok=True)
 
