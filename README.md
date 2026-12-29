@@ -222,6 +222,24 @@ stops before removing those dialogs from Qdrant.
 Follow the [Qdrant recovery guide](CloudSearchMCP/RAG.md#recovery) to test
 a snapshot in isolation or rebuild the index from restored JSON.
 
+## Desktop sync
+
+A trusted desktop client can run `make sync-ui` in this checkout with
+`CHATGPTDIALOGS_EXPECTED_FOLDER` set to the full path of the open `dialogs`
+directory. The command checks that it belongs to the configured archive and
+signed-in account before downloading or writing anything. It uses this
+checkout’s script even if `CLOUD_SCRIPT` points to a different worktree.
+It honors the Make volume, Python, snapshot and worker settings. Rate-limit
+retries are bounded so the UI can report a failure.
+
+Read only stdout lines prefixed with `sync-v1 ` as JSON. Other diagnostics
+may contain private paths. The `phase` field reports checking, catalog,
+download (saved, failed and total changed dialogs), snapshot, index and
+optional rag (fragments). A waiting event gives the retry delay in seconds.
+Only `done` and a zero process exit status together signal success. A partial
+download or an index error may leave new local files. Retry after resolving
+the failure. Ordinary `make sync` retains its original behavior.
+
 ## Sync and resume
 
 | Command | When to use it |

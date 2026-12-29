@@ -54,6 +54,37 @@ def conversation():
 
 
 class TestCloudBackup(unittest.TestCase):
+    def test_ui_sync_checks_account_before_writes_and_reports_progress(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            dialogs = base / "live/account/dialogs"
+            dialogs.mkdir(parents=True)
+            args = ["cloud_backup", "--archive-dir", str(base / "live"),
+                    "--snapshot-dir", str(base / "copies"), "sync", "--ui"]
+            client = Mock(scope="account")
+            client.catalog.return_value = {"conversations": [{"id": CONVERSATION_ID, "update_time": 100}],
+                                           "projects": {}}
+            client.conversation.return_value = conversation()
+            with patch.object(backup, "ChatGPT", return_value=client), patch("sys.argv", args), \
+                    patch.dict(backup.os.environ, {"CHATGPTDIALOGS_EXPECTED_FOLDER": str(base / "other")}), \
+                    patch.object(backup, "ui_progress") as progress:
+                self.assertEqual(backup.main(), 1)
+                progress.assert_called_once_with("mismatch")
+                client.catalog.assert_not_called()
+                self.assertFalse((dialogs.parent / ".lock").exists())
+                progress.reset_mock()
+                backup.os.environ["CHATGPTDIALOGS_EXPECTED_FOLDER"] = str(dialogs)
+                self.assertEqual(backup.main(), 0)
+                self.assertEqual([call.args[0] for call in progress.call_args_list],
+                                 ["checking", "catalog", "download", "download", "snapshot", "index", "done"])
+                self.assertEqual(progress.call_args_list[3].kwargs, dict(saved=1, total=1, failed=0))
+                with patch.object(backup, "refresh_indexes", side_effect=BackupError("offline")):
+                    self.assertEqual(backup.main(), 1)
+                    progress.assert_called_with("indexError")
+                with Archive(dialogs.parent).locked():
+                    self.assertEqual(backup.main(), 1)
+                    progress.assert_called_with("busy")
+
     def test_normalization_selects_visible_messages_on_current_branch(self):
         data = conversation()
         result = normalize(data, Path("raw.json.gz"))
@@ -377,6 +408,7 @@ class TestCloudBackup(unittest.TestCase):
     def test_rate_limit_waits_for_retry_after_and_retries(self):
         client = object.__new__(ChatGPT)
         client.scope = "test"
+        client.progress = Mock()
         client.wait_for_rate_limit = False
         client.cancelled = threading.Event()
         client.credentials = lambda: ("test", "synthetic-token", "synthetic-account")
@@ -392,6 +424,7 @@ class TestCloudBackup(unittest.TestCase):
             with patch.object(client.cancelled, "wait", return_value=False) as wait:
                 self.assertEqual(client.request("conversations"), {"items": []})
         wait.assert_called_once_with(15)
+        client.progress.assert_called_once_with("waiting", seconds=15)
         self.assertEqual(opener.open.call_count, 2)
 
 
